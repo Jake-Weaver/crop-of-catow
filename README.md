@@ -1,10 +1,11 @@
 # Crop of Catow
 
-A free, online, multi-player Catan/Colonist-style board game — **peanuts instead of wheat** — with
-bots, multiple maps, a live mod panel, and real-time online play.
+A free, online, multi-player settlement-building board game — players roll dice, collect
+resources, build settlements, cities and roads, trade, move a robber, and race to 10 points —
+with bots, multiple maps, a live mod panel, and real-time online play. **Peanuts instead of wheat.**
 
-**IP (hard rule):** original name + resource set (sheep, brick, wood, **peanuts**, ore, desert).
-No "Catan" name/art, no *Peanuts*-comic IP (per the cropofnow brand rule).
+**IP (hard rule):** fully original name + resource set (sheep, brick, wood, **peanuts**, ore, desert).
+No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic IP (cropofnow brand rule).
 
 ## Where it lives
 A hidden, share-code-gated link on cropofnow.com:

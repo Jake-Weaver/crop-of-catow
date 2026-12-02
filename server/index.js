@@ -10,6 +10,11 @@
 //   client -> {type:'action', action}
 //   server -> {type:'room', code, state, you}
 //   server -> {type:'state', state} | {type:'error', error} | {type:'end'}
+//   `error` is one of: no-such-room | room-full | room-over
+//   (protocol) or bad-message (malformed JSON / payload) | unknown-message
+//   (unknown type) or an engine message (illegal action, e.g. building
+//   before moving the robber on a 7). Malformed input never crashes: each
+//   bad message gets a {type:'error'} and the socket lives on.
 //
 // Rooms live in an in-memory `Map` (v1: a server restart drops open rooms).
 // Binds LOOPBACK ONLY (`127.0.0.1:3101`) — Caddy is the sole public entry.
@@ -48,62 +53,97 @@ export function startServer() {
 
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    try {
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    } catch (e) {
+      console.error('[catow-ws] upgrade failed', e);
+      socket.destroy();
+    }
   });
 
   wss.on('connection', (ws) => {
     let binding = null; // { code, playerId }
+    // A socket 'error' (broken pipe, TLS hiccup) must never crash the
+    // process: an unhandled 'error' event on the socket would throw.
+    ws.on('error', () => {});
     ws.on('message', (raw) => {
       let msg;
       try {
         msg = JSON.parse(raw.toString());
       } catch {
-        return;
+        return send(ws, { type: 'error', error: 'bad-message' });
       }
-      if (!msg || typeof msg !== 'object' || !msg.type) return;
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.type !== 'string')
+        return send(ws, { type: 'error', error: 'bad-message' });
 
-      if (msg.type === 'create') {
-        if (binding) return; // one room per socket
-        const host = msg.host && typeof msg.host === 'object' ? msg.host : {};
-        const bots = Array.isArray(msg.bots) ? msg.bots.slice(0, MAX_PLAYERS - 1) : [];
-        const room = new Room({
-          code: newCode(),
-          seed: Number.isFinite(Number(msg.seed)) ? Number(msg.seed) : 0,
-          map: typeof msg.map === 'string' ? msg.map : 'standard',
-          mods: msg.mods && typeof msg.mods === 'object' ? msg.mods : undefined,
-          hostName: String(host.name || 'Host').slice(0, 18),
-          hostColor: typeof host.color === 'string' && host.color ? host.color : undefined,
-          bots,
-        });
-        rooms.set(room.code, room);
-        binding = { code: room.code, playerId: 'h1' };
-        room.attach(ws, room.humans[0].name);
-        send(ws, { type: 'room', code: room.code, state: room.game.state, you: 'h1' });
-      } else if (msg.type === 'join') {
-        const room = rooms.get(String(msg.code || ''));
-        if (!room) return send(ws, { type: 'error', error: 'no-such-room' });
-        if (room.game.state.players.length >= MAX_PLAYERS)
-          return send(ws, { type: 'error', error: 'room-full' });
-        if (room.game.state.winner) return send(ws, { type: 'error', error: 'room-over' });
-        const name = String(msg.name || 'Player').trim().slice(0, 18);
-        const existing = room.humans.find((h) => h.name === name);
-        let playerId;
-        if (existing) {
-          // Reconnect: re-attach the same seat by name (full state rides the reply).
-          playerId = existing.id;
+      try {
+        if (msg.type === 'create') {
+          if (binding) return; // one room per socket
+          const host =
+            msg.host && typeof msg.host === 'object' && !Array.isArray(msg.host) ? msg.host : {};
+          // Tolerate garbage: non-object bot entries are dropped (the Room
+          // would treat them as defaults anyway). Unknown `map`/`mods` are
+          // clamped, never a throw — maps.js falls back to the standard port
+          // profile and mods.js's getMods() merges onto the defaults.
+          const bots = (Array.isArray(msg.bots) ? msg.bots : [])
+            .slice(0, MAX_PLAYERS - 1)
+            .filter((b) => b && typeof b === 'object' && !Array.isArray(b));
+          const room = new Room({
+            code: newCode(),
+            seed: Number.isFinite(Number(msg.seed)) ? Number(msg.seed) : 0,
+            map: typeof msg.map === 'string' ? msg.map : 'standard',
+            mods:
+              msg.mods && typeof msg.mods === 'object' && !Array.isArray(msg.mods)
+                ? msg.mods
+                : undefined,
+            hostName: String(host.name || 'Host').slice(0, 18),
+            hostColor: typeof host.color === 'string' && host.color ? host.color : undefined,
+            bots,
+          });
+          rooms.set(room.code, room);
+          binding = { code: room.code, playerId: 'h1' };
+          room.attach(ws, room.humans[0].name);
+          send(ws, { type: 'room', code: room.code, state: room.game.state, you: 'h1' });
+        } else if (msg.type === 'join') {
+          const room = rooms.get(String(msg.code || ''));
+          if (!room) return send(ws, { type: 'error', error: 'no-such-room' });
+          const name = String(msg.name || 'Player').trim().slice(0, 18);
+          const existing = room.humans.find((h) => h.name === name);
+          let playerId;
+          if (existing) {
+            // Reconnect: re-attach the same seat by name (full state rides the
+            // reply). A reconnect adds NO player, so it is allowed even when the
+            // room is full (or finished) — only a brand-new seat is gated below.
+            playerId = existing.id;
+          } else {
+            if (room.game.state.players.length >= MAX_PLAYERS)
+              return send(ws, { type: 'error', error: 'room-full' });
+            if (room.game.state.winner) return send(ws, { type: 'error', error: 'room-over' });
+            playerId = room.addHuman(name);
+            if (!playerId) return send(ws, { type: 'error', error: 'room-full' });
+          }
+          binding = { code: room.code, playerId };
+          room.attach(ws, name);
+          send(ws, { type: 'room', code: room.code, state: room.game.state, you: playerId });
+          // A late joiner appears in everyone's state — broadcast it.
+          room.broadcast({ type: 'state', state: room.game.state });
+        } else if (msg.type === 'action') {
+          if (!binding) return send(ws, { type: 'error', error: 'bad-message' });
+          if (!msg.action || typeof msg.action !== 'object' || Array.isArray(msg.action))
+            return send(ws, { type: 'error', error: 'bad-message' });
+          const room = rooms.get(binding.code);
+          if (!room) return send(ws, { type: 'error', error: 'no-such-room' });
+          // Engine validation errors (not your turn, move-the-robber-before-
+          // building on a 7, illegal build, ...) come back as {type:'error'}.
+          room.handleAction(binding.playerId, msg.action, ws);
         } else {
-          playerId = room.addHuman(name);
-          if (!playerId) return send(ws, { type: 'error', error: 'room-full' });
+          send(ws, { type: 'error', error: 'unknown-message' });
         }
-        binding = { code: room.code, playerId };
-        room.attach(ws, name);
-        send(ws, { type: 'room', code: room.code, state: room.game.state, you: playerId });
-        // A late joiner appears in everyone's state — broadcast it.
-        room.broadcast({ type: 'state', state: room.game.state });
-      } else if (msg.type === 'action') {
-        if (!binding) return;
-        const room = rooms.get(binding.code);
-        if (room) room.handleAction(binding.playerId, msg.action, ws);
+      } catch (e) {
+        // A client message must never crash the process: log + degrade to a
+        // protocol error and keep the socket (or drop it if it's dead).
+        console.error('[catow-ws] message handler error', e);
+        send(ws, { type: 'error', error: 'bad-message' });
       }
     });
 

@@ -13,8 +13,10 @@
 
   <main id="app">
     <header class="topbar">
-      <div class="logo"><span class="logo-nut">🥜</span> Crop of <b>Catow</b></div>
+      <div class="logo"><span class="logo-nut" aria-hidden="true">🥜</span> Crop of <b>Catow</b></div>
       <span class="tagline">peanuts instead of wheat</span>
+      <button id="rules-btn" class="icon-btn rules-btn" type="button"
+              title="How to play" aria-label="How to play">?</button>
     </header>
 
     <!-- ============ setup ============ -->
@@ -83,7 +85,10 @@
     </section>
   </main>
 
-  <div id="toast"></div>
+  <!-- "How to play" overlay (content injected by ui.js) -->
+  <div id="rules" class="rules-overlay" hidden></div>
+
+  <div id="toast" role="status" aria-live="polite"></div>
   <script type="module" src="game/ui.js"></script>
 </body>
 </html>

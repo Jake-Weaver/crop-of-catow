@@ -1,10 +1,10 @@
-// Crop of Catow — visual layer (stage 3).
+// Crop of Catow — visual layer (stage 3, polished).
 //
 // Renders engine state as self-contained SVG (no external assets):
 //   renderBoard(container, state, view?)  — the whole board (hexes, tokens,
 //   ports, roads, settlements/cities, robber, hover highlights, click targets)
 //   renderReserves(el, player)            — per-player resource-reserve strip
-//   spinDice(el, [a,b]) / setDice(el)     — the dice with a short spin
+//   spinDice(el, [a,b]) / setDice(el)     — the dice with a short tumble spin
 //
 // Resource icons are inline SVG (see GLYPHS) so the game is fully offline.
 
@@ -29,12 +29,12 @@ export const RESOURCE_META = [
 ];
 
 const HEX_FILL = {
-  SHEEP: '#a9c46c',
-  BRICK: '#c96f4a',
-  WOOD: '#a9743f',
-  PEANUTS: '#e5b94e',
-  ORE: '#a3a8ae',
-  [DESERT]: '#e8d5a8',
+  SHEEP: '#aecb72',
+  BRICK: '#cd7148',
+  WOOD: '#b07a42',
+  PEANUTS: '#e8bc4f',
+  ORE: '#a7adb4',
+  [DESERT]: '#ead8ab',
 };
 const HEX_STROKE = {
   SHEEP: '#7c9448',
@@ -96,9 +96,9 @@ export function resourceIcon(res, px = 20) {
 
 function boardGlyph(res, cx, cy, scale) {
   // scale: board-units per 24px of glyph
-  const s = (scale || 0.038) / 1;
+  const s = scale || 0.06;
   return (
-    `<g transform="translate(${cx - 12 * s} ${cy - 12 * s}) scale(${s})" class="glyph">${GLYPHS[res] || ''}</g>`
+    `<g transform="translate(${cx - 12 * s} ${cy - 12 * s}) scale(${s})" class="glyph" aria-hidden="true">${GLYPHS[res] || ''}</g>`
   );
 }
 
@@ -119,7 +119,12 @@ function hexCorners(r, q) {
 
 // ---- board rendering ---------------------------------------------------------
 // view: { onVertex(id)?, onEdge(id)?, onHex(index)?, legalVertices:Set, legalEdges:Set,
-//         legalHexes:Set, haloColor? }
+//         legalHexes:Set, haloColor?, turnId? }
+//
+// Per-container memory of where the robber sat on the last render — when it
+// has moved, the new spot gets a short drop-in + expanding-ring flourish.
+const prevRobberPos = new WeakMap();
+
 export function renderBoard(container, state, view = {}) {
   const s = state;
   const v0 = s.vertices;
@@ -132,7 +137,6 @@ export function renderBoard(container, state, view = {}) {
   }
   const pad = 1.5;
   const vb = `${minX - pad} ${minY - pad} ${maxX - minX + 2 * pad} ${maxY - minY + 2 * pad}`;
-  const W = maxX - minX + 2 * pad;
 
   const boardCx = (minX + maxX) / 2;
   const boardCy = (minY + maxY) / 2;
@@ -142,6 +146,10 @@ export function renderBoard(container, state, view = {}) {
   const legalH = view.legalHexes || new Set();
   const halo = view.haloColor || BRAND.tan;
 
+  const prev = prevRobberPos.get(container);
+  const robberMoved = !!prev && prev.hex != null && prev.hex !== s.robberHex;
+  prevRobberPos.set(container, { hex: s.robberHex });
+
   const parts = [];
   parts.push(`<svg class="catow-board" viewBox="${vb}" role="img" aria-label="Catow board">`);
 
@@ -149,6 +157,7 @@ export function renderBoard(container, state, view = {}) {
   for (const h of s.hexes) {
     const pts = hexCorners(h.r, h.q).map((p) => `${p.x.toFixed(3)},${p.y.toFixed(3)}`).join(' ');
     const c = hexCenter(h.r, h.q);
+    const isDesert = !h.resource || h.resource === DESERT;
     const fill = HEX_FILL[h.resource] || HEX_FILL[DESERT];
     const stroke = HEX_STROKE[h.resource] || HEX_STROKE[DESERT];
     const isRobber = s.robberHex === h.index;
@@ -162,8 +171,9 @@ export function renderBoard(container, state, view = {}) {
       `class="hex ${isRobber ? 'hex-robber' : ''} ${clickable ? 'hex-click' : ''}" data-hex="${h.index}">` +
       `<title>${label}</title></polygon>`
     );
-    // resource glyph
-    if (h.resource !== DESERT) parts.push(boardGlyph(h.resource, c.x, c.y + 0.18, 0.05));
+    // resource glyph (deserts get the dune mark too, a touch smaller)
+    const gy = c.y + (h.number ? 0.27 : 0.05);
+    parts.push(boardGlyph(isDesert ? DESERT : h.resource, c.x, gy, isDesert ? 0.055 : 0.06));
     // number token
     if (h.number) {
       const hot = h.number === 6 || h.number === 8;
@@ -195,19 +205,21 @@ export function renderBoard(container, state, view = {}) {
         );
       }
     }
-    // robber
+    // robber (with a move flourish when it just changed hexes)
     if (isRobber) {
       parts.push(
-        `<g class="robber" transform="translate(${c.x + 0.55} ${c.y + 0.5})">` +
+        `<g class="robber ${robberMoved ? 'robber-moved' : ''}" transform="translate(${c.x + 0.55} ${c.y + 0.5})">` +
+        (robberMoved ? `<circle r="0.52" class="robber-ring"/>` : '') +
+        `<g class="robber-core">` +
         `<circle r="0.34" fill="#2f2a26" stroke="#f7ecd9" stroke-width="0.05"/>` +
         `<circle cy="-0.06" r="0.11" fill="#f7ecd9"/><path d="M-0.16 0.2 L0 -0.04 L0.16 0.2 Z" fill="#f7ecd9"/>` +
-        `</g><title>Robber (blocked tile)</title>`
+        `</g><title>Robber (blocked tile)</title></g>`
       );
     }
   }
 
   // --- roads (cream underlay first, then colored) ---
-  const byPlayerRoads = s.players.map((p) => p.roads.map((e) => ({ e, color: p.color })));
+  const byPlayerRoads = s.players.map((p) => p.roads.map((e) => ({ e, color: p.color, pid: p.id })));
   for (const layer of byPlayerRoads) {
     for (const { e } of layer) {
       const ed = s.edges[e];
@@ -216,12 +228,12 @@ export function renderBoard(container, state, view = {}) {
     }
   }
   for (const layer of byPlayerRoads) {
-    for (const { e, color } of layer) {
+    for (const { e, color, pid } of layer) {
       const ed = s.edges[e];
       const a = v0[ed.a], b = v0[ed.b];
       parts.push(
         `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${color}" ` +
-        `stroke-width="0.13" stroke-linecap="round" class="road" data-edge="${e}"/>`
+        `stroke-width="0.13" stroke-linecap="round" class="road${pid === view.turnId ? ' turn-glow' : ''}" data-edge="${e}"/>`
       );
       if (legalE.has(e)) {
         parts.push(
@@ -232,12 +244,13 @@ export function renderBoard(container, state, view = {}) {
     }
   }
 
-  // --- buildings ---
+  // --- buildings (the current turn's buildings glow softly) ---
   for (const p of s.players) {
+    const glow = p.id === view.turnId ? ' turn-glow' : '';
     for (const v of p.cities) {
       const vt = v0[v];
       parts.push(
-        `<g transform="translate(${vt.x} ${vt.y})" class="city" data-v="${v}">` +
+        `<g transform="translate(${vt.x} ${vt.y})" class="city${glow}" data-v="${v}">` +
         `<rect x="-0.34" y="-0.34" width="0.68" height="0.68" rx="0.14" fill="${p.color}" stroke="#fff9ee" stroke-width="0.05"/>` +
         `<rect x="-0.16" y="-0.16" width="0.32" height="0.32" rx="0.06" fill="none" stroke="#fff9ee" stroke-width="0.05"/>` +
         `<title>${p.name} — city</title></g>`
@@ -246,7 +259,7 @@ export function renderBoard(container, state, view = {}) {
     for (const v of p.settlements) {
       const vt = v0[v];
       parts.push(
-        `<g transform="translate(${vt.x} ${vt.y})" class="settle" data-v="${v}">` +
+        `<g transform="translate(${vt.x} ${vt.y})" class="settle${glow}" data-v="${v}">` +
         `<path d="M-0.27 0.3 L-0.27 -0.04 L0 -0.3 L0.27 -0.04 L0.27 0.3 Z" ` +
         `fill="${p.color}" stroke="#fff9ee" stroke-width="0.05"><title>${p.name} — settlement</title></path></g>`
       );
@@ -321,7 +334,7 @@ export function renderReserves(el, player) {
   const knights = player.army || 0;
   const shield =
     `<span class="res-tile ${knights === 0 ? 'res-empty' : ''}" title="Knights (army)">` +
-    `<svg viewBox="0 0 24 24" width="20" height="20"><path d="M12 2 L20 6 V12 C20 17 16 20.5 12 22 C8 20.5 4 17 4 12 V6 Z" ` +
+    `<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 2 L20 6 V12 C20 17 16 20.5 12 22 C8 20.5 4 17 4 12 V6 Z" ` +
     `fill="#4a5568" stroke="#fff9ee" stroke-width="1.4"/><path d="M12 6 V18 M8 9 H16" stroke="#f7ecd9" stroke-width="1.6"/></svg>` +
     `<b>${knights}</b></span>`;
   el.innerHTML = items.join('') + shield;
@@ -338,17 +351,37 @@ function dieHTML(value, rolling) {
     const on = value && PIPS[value].includes(i);
     cells += `<i class="pip ${on ? 'pip-on' : ''}" style="grid-row:${row};grid-column:${col}"></i>`;
   }
-  return `<div class="die ${rolling ? 'die-rolling' : ''}">${cells}</div>`;
+  return `<div class="die ${rolling ? 'die-rolling' : ''}" role="img" aria-label="die">${cells}</div>`;
 }
-// Show the last roll with a short spin (value revealed after ~550ms).
+
+// Tumble: a few quick random faces, then the real roll settles.
+const ROLL_TICKS = 6;
+const ROLL_TICK_MS = 85;
+let diceSpinTimer = null;
+
 export function spinDice(el, roll) {
-  el.innerHTML = dieHTML(0, true) + dieHTML(0, true);
-  setTimeout(() => setDice(el, roll), 560);
+  if (diceSpinTimer) { clearTimeout(diceSpinTimer); diceSpinTimer = null; }
+  let ticks = 0;
+  const step = () => {
+    ticks += 1;
+    if (ticks <= ROLL_TICKS) {
+      el.innerHTML =
+        dieHTML(1 + Math.floor(Math.random() * 6), true) +
+        dieHTML(1 + Math.floor(Math.random() * 6), true);
+      diceSpinTimer = setTimeout(step, ROLL_TICK_MS);
+    } else {
+      diceSpinTimer = null;
+      setDice(el, roll);
+    }
+  };
+  step();
 }
+
 export function setDice(el, roll) {
+  if (diceSpinTimer) { clearTimeout(diceSpinTimer); diceSpinTimer = null; }
   el.innerHTML = roll
     ? dieHTML(roll[0], false) + dieHTML(roll[1], false)
-    : '<span class="dice-idle">—</span>';
+    : '<span class="dice-idle" aria-label="no rolls yet">—</span>';
 }
 
 // ---- score (pure function of state — used by the win screen) -------------------

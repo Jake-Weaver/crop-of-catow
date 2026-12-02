@@ -7,7 +7,7 @@
 
 import { Game, BUILD_COSTS } from './engine.js';
 import { ARCHETYPES } from './maps.js';
-import { getMods, mergeMods, DEFAULT_MODS, PRESETS } from './mods.js';
+import { getMods, mergeMods, DEFAULT_MODS, PRESETS, listPresets } from './mods.js';
 import { listPersonalities, PERSONALITIES, LEVELS } from './bots.js';
 import { localSession } from './session.js';
 import { netSession } from './net.js';
@@ -21,18 +21,23 @@ import { initGate } from './gate.js';
 const PLAYER_COLORS = ['#e0392b', '#2b6ce0', '#3aa03a', '#e0b42b'];
 const MAX_PLAYERS = 4;
 
+// Fallback descriptions for maps that don't ship their own — the picker itself
+// is data-driven from maps.js's ARCHETYPES, so a new map shows up on its own
+// (and can carry its own description via a `desc`/`description` field).
 const MAP_DESC = {
   standard: 'The classic 19-hex island — four ports (two 3:1, two 2:1). Balanced play.',
   'long-coast': 'Five ports (two 3:1, three 2:1) and a longer coastline — cheap trading rewards coast builders.',
   'desert-heavy': 'Two or three deserts and only three ports — a dry, tight island.',
 };
 
-const PRESET_LABELS = {
-  classic: 'Classic',
-  peanutBoom: 'Peanut Boom (+peanuts, big start)',
-  hardMode: 'Hard Mode (win at 12, 3:1 trades)',
-  quickGame: 'Quick Game (win at 6)',
-};
+// "peanutBoom" -> "Peanut boom", "long-coast" -> "Long coast".
+function prettifyKey(key) {
+  return String(key)
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim();
+}
 
 // ---- module state -------------------------------------------------------------
 let config = {
@@ -85,9 +90,11 @@ function show(screenId) {
   for (const id of ['setup', 'game', 'win']) $('#' + id).hidden = id !== screenId;
 }
 let toastTimer = null;
-function toast(msg) {
+function toast(msg, kind) {
   const t = $('#toast');
   t.textContent = msg;
+  t.classList.remove('toast-error');
+  if (kind === 'error') t.classList.add('toast-error');
   t.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
@@ -210,16 +217,34 @@ function buildSetup() {
   addB.disabled = config.players.length + config.bots.length >= MAX_PLAYERS;
 }
 
+// The map list is data-driven: ARCHETYPES (maps.js) is the single source of
+// truth. Entries may be plain ids ("long-coast") or objects
+// ({id|key|name, desc|description, label?}) — both render, and a map added
+// upstream appears here with no change to this file.
 function buildMapCards() {
   const box = $('#map-cards');
   box.innerHTML = '';
   for (const m of ARCHETYPES) {
-    const card = el('div', 'map-card' + (config.map === m ? ' selected' : ''));
-    card.innerHTML = `<b>${m.replace('-', ' ')}</b><small>${MAP_DESC[m]}</small>`;
-    card.addEventListener('click', () => {
-      config.map = m;
+    const isObj = m && typeof m === 'object';
+    const id = isObj ? m.id || m.key || m.name : m;
+    if (!id) continue;
+    const label = (isObj && m.label) || prettifyKey(id);
+    const desc = (isObj && (m.desc || m.description)) || MAP_DESC[id] ||
+      `The ${prettifyKey(id)} island — its hexes and ports are reshuffled by the board seed.`;
+    const card = el('div', 'map-card' + (config.map === id ? ' selected' : ''));
+    card.innerHTML = `<b>${label}</b><small>${desc}</small>`;
+    card.setAttribute('role', 'button');
+    card.setAttribute('aria-pressed', String(config.map === id));
+    card.tabIndex = 0;
+    const pick = () => {
+      if (config.map === id) return;
+      config.map = id;
       buildMapCards();
       updatePreview();
+    };
+    card.addEventListener('click', pick);
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); }
     });
     box.append(card);
   }
@@ -270,19 +295,27 @@ function buildModPanel() {
   };
   box.querySelectorAll('input').forEach((i) => i.addEventListener('input', () => apply()));
 
-  // preset buttons
+  // preset buttons — data-driven from mods.js: listPresets() is the source of
+  // truth, so a preset added upstream shows up here with no UI change. A
+  // preset object may carry `label`/`desc` fields to override the name derived
+  // from its key; anything else is treated as raw mod values (mergeMods
+  // ignores unknown fields).
   const pr = box.querySelector('#preset-row');
-  const addPreset = (key, label, mods) => {
-    const b = el('button', 'btn preset-btn' + (currentPresetName() === key ? ' active' : ''), label);
+  const addPreset = (key, mods) => {
+    const presetMods = (mods && typeof mods === 'object') ? mods : {};
+    const label = (typeof presetMods.label === 'string' && presetMods.label) || prettifyKey(key);
+    const desc = typeof presetMods.desc === 'string' ? ' (' + presetMods.desc + ')' : '';
+    const b = el('button', 'btn preset-btn' + (currentPresetName() === key ? ' active' : ''), label + desc);
+    b.title = desc ? presetMods.desc : 'Load this mod set';
     b.addEventListener('click', () => {
-      config.mods = mergeMods(mods);
+      config.mods = mergeMods(presetMods);
       buildModPanel();
       updatePreview();
     });
     pr.append(b);
   };
-  addPreset('classic', PRESET_LABELS.classic, DEFAULT_MODS);
-  for (const [key, mods] of Object.entries(PRESETS)) addPreset(key, PRESET_LABELS[key] || key, mods);
+  addPreset('classic', { ...DEFAULT_MODS });
+  for (const key of listPresets()) addPreset(key, PRESETS[key]);
 
   box.querySelector('#m-reshuffle').addEventListener('click', () => {
     config.seed = 1 + Math.floor(Math.random() * 999999);
@@ -456,7 +489,7 @@ function onMessage(msg) {
       relockGate(msg.error);
       return;
     }
-    toast(msg.error);
+    toast(msg.error, 'error');
   }
   if (msg.type === 'state' && session && session.host && session.code && !netFallback) {
     ensureShareBox();
@@ -511,6 +544,7 @@ function renderGame() {
       mode = null;
     };
   }
+  view.turnId = s.turn.id; // subtle glow on the current player's buildings
   renderBoard($('#board'), s, view);
 
   // player panels
@@ -748,31 +782,40 @@ function renderTradePanel() {
 // ---- win screen --------------------------------------------------------------------
 function renderWin() {
   const s = state;
+  const ranked = [...s.players].sort((a, b) => playerScore(s, b) - playerScore(s, a));
   const winner = s.players.find((p) => p.id === s.winner);
   const box = $('#win-scores');
   box.innerHTML = '';
-  for (const p of [...s.players].sort((a, b) => playerScore(s, b) - playerScore(s, a))) {
+  ranked.forEach((p, i) => {
+    const rank = i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : String(i + 1) + '.';
+    const badges = [];
+    if (s.longestRoad.player === p.id) badges.push('🛤 longest road +2');
+    if (s.largestArmy.player === p.id) badges.push('🛡 largest army +2');
     const row = el('div', 'win-row' + (p.id === s.winner ? ' winner' : ''));
     row.innerHTML =
+      `<span class="win-rank" aria-label="rank ${i + 1}">${rank}</span>` +
       `<span class="turn-dot" style="background:${p.color}"></span>` +
       `<b>${p.name}</b>` +
-      `<span class="win-detail">${p.settlements.length} settle · ${p.cities.length} cities · ${p.roads.length} roads · ${p.army} knights</span>` +
+      `<span class="win-detail">${p.settlements.length} settle · ${p.cities.length} cities · ${p.roads.length} roads · ${p.army} knights` +
+      (badges.length ? ` <i class="win-badge">${badges.join(' · ')}</i>` : '') + `</span>` +
       `<span class="win-score">${playerScore(s, p)}</span>`;
     box.append(row);
-  }
+  });
   $('#win-name').textContent = winner ? winner.name : '—';
   show('win');
 }
 
 // ---- online extras: share link + re-locking the gate ---------------------------------
-// The host's "share this link" box: the full ?c=<CODE> URL + a copy button.
+// The host's "share this link" box: the code shown big, the full URL under it,
+// and copy buttons for both.
 function ensureShareBox() {
   if (shareBuilt || !session || !session.code) return;
   shareBuilt = true;
-  const url = location.origin + location.pathname + '?c=' + session.code;
+  const code = session.code;
+  const url = location.origin + location.pathname + '?c=' + code;
   // Put the code in the address bar — this URL is the shareable one.
   try {
-    history.replaceState(null, '', location.pathname + '?c=' + session.code);
+    history.replaceState(null, '', location.pathname + '?c=' + code);
   } catch (e) {
     /* file:// or sandboxed — the share box still shows the full URL */
   }
@@ -781,28 +824,38 @@ function ensureShareBox() {
   box.innerHTML =
     '<h2>Share this link</h2>' +
     '<p class="mod-note">Send it to a friend — they join your game (4 seats max, bots included).</p>' +
-    '<div class="share-url">' + url + '</div>';
-  const copy = el('button', 'btn', 'Copy link');
-  copy.addEventListener('click', async () => {
+    `<div class="share-code" aria-label="Share code">${code}</div>` +
+    `<div class="share-url" aria-label="Share link">${url}</div>`;
+
+  const copyText = async (text, okMsg) => {
     try {
-      await navigator.clipboard.writeText(url);
-      toast('Link copied — send it to a friend');
+      await navigator.clipboard.writeText(text);
+      toast(okMsg);
     } catch (e) {
-      const u = box.querySelector('.share-url');
+      // Clipboard API can fail (e.g. non-secure origins) — select the text so
+      // the user can finish with a normal copy.
+      const target = box.querySelector(text === url ? '.share-url' : '.share-code');
       const range = document.createRange();
-      range.selectNodeContents(u);
+      range.selectNodeContents(target || box);
       const sel = window.getSelection();
       sel.removeAllRanges();
       sel.addRange(range);
       try {
         document.execCommand('copy');
-        toast('Link copied — send it to a friend');
+        toast(okMsg);
       } catch (e2) {
-        toast('Copy failed — select and copy the link above');
+        toast('Copy failed — the text is selected, press Ctrl+C', 'error');
       }
     }
-  });
-  box.append(copy);
+  };
+
+  const copyRow = el('div', 'share-actions');
+  const copyLink = el('button', 'btn', 'Copy link');
+  copyLink.addEventListener('click', () => copyText(url, 'Link copied — send it to a friend'));
+  const copyCode = el('button', 'btn', 'Copy code');
+  copyCode.addEventListener('click', () => copyText(code, 'Code copied — send it to a friend'));
+  copyRow.append(copyLink, copyCode);
+  box.append(copyRow);
   const side = $('#game .side');
   if (side) side.prepend(box);
   else document.querySelector('#game').append(box);
@@ -840,12 +893,111 @@ function afterGate() {
   }
 }
 
+// ---- "How to play" overlay -----------------------------------------------------------
+// Driven from the UI: a `?` button in the top bar opens a dismissible dialog
+// (backdrop click, ✕, or Esc all close it). Content is built from engine
+// data (BUILD_COSTS) so it stays in sync with the game. gate.js reaches the
+// same overlay through the window.CATOW_RULES hook.
+function rulesMarkup() {
+  return `
+    <div class="rules-backdrop" data-rules-close></div>
+    <div class="card rules-card" role="dialog" aria-modal="true" aria-labelledby="rules-title">
+      <button class="icon-btn rules-close" data-rules-close aria-label="Close how to play">✕</button>
+      <h2 id="rules-title">How to play</h2>
+
+      <section>
+        <h3>Setup</h3>
+        <p>2–4 players. Everyone gets a free starting hand and is placed on the
+        board with one settlement and one road (free, on spread-out coast corners
+        that don't touch each other).</p>
+      </section>
+
+      <section>
+        <h3>Rolling</h3>
+        <p>Each turn starts with a roll of two dice. Every hex whose number matches
+        the roll hands out its resource — 1 per settlement, 2 per city, to each
+        player built on that hex. The desert never produces. You can hold at
+        most <b>7</b> cards of any one resource.</p>
+      </section>
+
+      <section>
+        <h3>Building</h3>
+        <ul>
+          <li><b>Settlement</b> — on an empty corner that doesn't touch your own buildings. ${costHTML(BUILD_COSTS.settlement)}</li>
+          <li><b>Road</b> — out from your settlement or city. ${costHTML(BUILD_COSTS.road)}</li>
+          <li><b>City</b> — upgrade one of your settlements; it then produces double. ${costHTML(BUILD_COSTS.city)}</li>
+          <li><b>Knight</b> — ${costHTML(BUILD_COSTS.knight)} Three knights = a very serious army.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h3>Trading</h3>
+        <ul>
+          <li><b>Bank</b> — trade ${DEFAULT_MODS.tradeRatio}:1 of one resource for 1 of another (the "trade ratio" mod can change this).</li>
+          <li><b>Ports</b> — standing on a <b>3:1</b> port lets you trade any resource for any at 3:1; a <b>2:1</b> port does it for its named resource.</li>
+          <li><b>Player to player</b> — offer any swap to anyone; they may accept or pass.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h3>The 7 and the robber</h3>
+        <p>Roll a <b>7</b> and nothing is collected. You must move the robber onto
+        a hex — it blocks that hex's production — and you steal one random card
+        from a random player who is built on the hex you chose. (The "robber luck"
+        mod makes a stolen move possible on non-7s too.)</p>
+      </section>
+
+      <section>
+        <h3>Scoring &amp; winning</h3>
+        <p>Settlement = 1 point, city = 2 points, <b>+2</b> for the longest road
+        (5 or more connected), <b>+2</b> for the largest army (3 or more knights).
+        First to the target score (${DEFAULT_MODS.targetScore} by default — the mods
+        can change it) wins.</p>
+      </section>
+
+      <button class="btn btn-primary rules-done" data-rules-close>Got it — let's roll</button>
+    </div>`;
+}
+
+function openRules() {
+  const mount = $('#rules');
+  if (!mount.hidden) return;
+  if (!mount.childElementCount) {
+    // Built once; the close listeners are attached at build time so re-opening
+    // never double-wires them.
+    mount.innerHTML = rulesMarkup();
+    mount.querySelectorAll('[data-rules-close]').forEach((n) => n.addEventListener('click', closeRules));
+  }
+  mount.hidden = false;
+  document.body.classList.add('rules-open');
+  const closeBtn = mount.querySelector('.rules-close');
+  if (closeBtn) closeBtn.focus();
+}
+function closeRules() {
+  const mount = $('#rules');
+  if (mount.hidden) return;
+  mount.hidden = true;
+  document.body.classList.remove('rules-open');
+  const rb = $('#rules-btn');
+  if (rb) rb.focus();
+}
+function wireRulesEsc() {
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('#rules').hidden) closeRules();
+  });
+}
+
 // ---- boot -----------------------------------------------------------------------------
 function boot() {
   buildSetup();
   buildMapCards();
   buildModPanel();
   updatePreview();
+
+  // "How to play" (top-bar `?` button) — also exposed for the gate screen.
+  $('#rules-btn').addEventListener('click', openRules);
+  wireRulesEsc();
+  window.CATOW_RULES = { open: openRules, close: closeRules };
 
   $('#add-human').addEventListener('click', () => {
     if (config.players.length + config.bots.length >= MAX_PLAYERS) return;

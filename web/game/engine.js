@@ -1,4 +1,4 @@
-// Crop of Catow — deterministic rules core (Catan-like, PEANUTS instead of wheat).
+// Crop of Catow — deterministic rules core (original settlement-building game, PEANUTS instead of wheat).
 //
 // Vanilla ESM, no DOM/browser globals, runs in Node and the browser.
 // The authoritative websocket backend (stage 4) owns the state and drives it:

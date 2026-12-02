@@ -2,11 +2,11 @@
 // Vanilla ESM, no DOM/browser globals, deterministic (all randomness from injected RNG).
 // Runs in both the browser and Node (the authoritative websocket backend imports it).
 
-// Resource set. PEANUTS replaces wheat. (Hard IP rule: no "Catan" names.)
+// Resource set. PEANUTS replaces wheat. (Hard IP rule: fully original — no third-party trademarked board-game names.)
 export const RESOURCES = ['SHEEP', 'BRICK', 'WOOD', 'PEANUTS', 'ORE'];
 export const DESERT = 'DESERT';
 
-// Standard Catan die distribution for the numbered hexes. NOTE: this multiset
+// Classic weighted die distribution for the numbered hexes. NOTE: this multiset
 // sums to 27, while a 19-hex board has at most 18 numbered hexes, so a board only
 // ever draws a subset of this bag. We always guarantee at least one 7 (the robber
 // start) regardless of the subset drawn. See generateBoard.

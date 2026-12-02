@@ -107,23 +107,30 @@ function renderLock(mount, reason) {
   mount.hidden = false;
   mount.innerHTML = `
     <div class="gate-card">
-      <div class="gate-lock">🥜🔒</div>
-      <h1>Crop of Catow</h1>
+      <div class="gate-lock" aria-hidden="true">🥜🔒</div>
+      <h1>Crop of <b>Catow</b></h1>
       <p class="gate-sub">
         This link is <strong>private</strong>.<br>Paste your share code to play.
       </p>
+      <label class="sr-only" for="gate-code">Share code</label>
       <input id="gate-code" class="gate-input" type="text" autocomplete="off"
              spellcheck="false" placeholder="e.g. ABC12345" />
       <button id="gate-unlock" class="btn btn-primary gate-btn">Unlock</button>
       <p class="gate-hint">
         Codes are 8+ characters. Friends get one from the host of a game.
       </p>
+      <button id="gate-rules" class="gate-rules" type="button">How to play?</button>
       <p class="gate-error" hidden>That code didn't work — check with your host.</p>
     </div>`;
 
   const input = mount.querySelector('#gate-code');
   const btn = mount.querySelector('#gate-unlock');
   const err = mount.querySelector('.gate-error');
+  const rulesBtn = mount.querySelector('#gate-rules');
+  rulesBtn.addEventListener('click', () => {
+    // ui.js exposes the rules overlay (also reachable from the top bar).
+    if (window.CATOW_RULES && window.CATOW_RULES.open) window.CATOW_RULES.open();
+  });
 
   if (reason) {
     err.hidden = false;

@@ -4,9 +4,10 @@
   "type": "module",
   "scripts": {
     "start": "node index.js",
-    "test": "node room.test.js && node index.test.js",
+    "test": "node room.test.js && node index.test.js && node e2e.test.js",
     "test:room": "node room.test.js",
-    "test:transport": "node index.test.js"
+    "test:transport": "node index.test.js",
+    "test:e2e": "node e2e.test.js"
   },
   "dependencies": {
     "ws": "^8"

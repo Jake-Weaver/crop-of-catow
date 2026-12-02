@@ -178,15 +178,25 @@ export class Room {
   // ---- actions -------------------------------------------------------------------
   /** Apply one engine action for `playerId`'s turn. Returns true only if it
    *  was their turn AND the action was legal (the engine throws otherwise —
-   *  we catch it and send `{type:'error'}` to the sending socket). */
+   *  we catch it and send `{type:'error'}` to the sending socket).
+   *  A malformed action payload is never applied: it surfaces as a
+   *  `bad-message` error, so a bad client can't wedge or crash the loop. */
   handleAction(playerId, action, socket) {
     const s = this.game.state;
+    const targets = socket ? [socket] : [...(this.playerSockets.get(playerId) || [])];
+    if (!action || typeof action !== 'object' || Array.isArray(action)) {
+      this._sendError(targets, 'bad-message');
+      return false;
+    }
     if (s.winner) return false;
     if (s.players[s.turn].id !== playerId) return false;
     try {
       this.game.applyAction(action);
     } catch (e) {
-      this._sendError(socket ? [socket] : [...(this.playerSockets.get(playerId) || [])], e.message);
+      // Engine validation errors (not your turn, move-the-robber-before-
+      // building on a 7, illegal build, unknown action type, ...) surface
+      // verbatim to the sender; the turn stays where it was.
+      this._sendError(targets, e.message);
       return false;
     }
     this.afterAction();

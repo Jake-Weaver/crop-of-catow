@@ -5,12 +5,13 @@
 > fan-out OOM'd the 5090 in Nov; a tight sequence is the safe + fastest path).
 
 ## Goal
-A free, online, multi-player Catan/Colonist-style game — **peanuts instead of wheat** — with bots,
+A free, online, multi-player settlement-building game — roll dice, collect resources, build
+settlements, cities and roads, trade, move a robber, race to 10 points (peanuts instead of wheat) — with bots,
 multiple maps, a live mod panel, and real-time online play. Lives at a hidden, share-code-gated link
 on cropofnow.com: `https://cropofnow.com/catow?c=<CODE>`.
 
-**IP (hard rule):** original name + resource set (sheep, brick, wood, **peanuts**, ore, desert).
-No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
+**IP (hard rule):** fully original name + resource set (sheep, brick, wood, **peanuts**, ore, desert).
+No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic IP (cropofnow brand rule).
 
 ## Build stages (in order)
 1. [x] **Engine + Maps + Mods** — `web/game/engine.js`, `maps.js`, `mods.js` + `engine.test.js`
@@ -22,7 +23,7 @@ No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
 ## Shared model (engine, bots, and server MUST agree on this)
 - **resources:** `SHEEP, BRICK, WOOD, PEANUTS, ORE, DESERT` (PEANUTS replaces wheat)
 - **board:** 19 hexes (rows 3-4-5-4-3). hex = `{ r, q, resource, number, ports: [] }`.
-  - `number` 2-12 (standard Catan distribution: 2×1, 3×2, 4×3, 5×4, 6×4, 7×4, 8×3, 9×2, 10×1, 11×2, 12×1) or 0 for desert.
+  - `number` 2-12 (the classic weighted 2–12 die distribution: 2×1, 3×2, 4×3, 5×4, 6×4, 7×4, 8×3, 9×2, 10×1, 11×2, 12×1) or 0 for desert.
   - `ports`: 2:1 (a resource) or 3:1 (any) — placed per map archetype.
 - **player:** `{ id, name, color, resources{}, settlements:Set, cities:Set, roads:Set, army, reserve[], score }`
   - score = settlements(1) + cities(2); +2 for longest road (≥5) and +2 for largest army (≥3) when those are the max.
