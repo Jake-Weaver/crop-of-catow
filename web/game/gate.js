@@ -10,6 +10,15 @@
 
 const STORAGE_KEY = 'catow-code';
 
+// Two ways to unlock without a host's share code:
+//  - host mode: the client creates a fresh room and becomes its host. We
+//    resolve with HOST_UNLOCK (never a real code) so ui.js maps it to a null
+//    "create" code rather than a join.
+//  - the always-on default room: the first person to open it hosts it; friends
+//    find it by this fixed code.
+export const HOST_UNLOCK = '__CATOW_HOST__';
+export const DEFAULT_ROOM = 'PEANUTS';
+
 // ---- validation hook --------------------------------------------------------
 // Stage 4 drop-in: assign `window.CATOW_GATE = { validate: async (code) => ({ok, room?}) }`
 // before the gate unlocks and the code is checked against the server (the room
@@ -82,14 +91,24 @@ export function initGate(mount, opts = {}) {
       resolveFn(code);
     }
   };
+  // Host mode: no share code to store — the client creates a fresh room and
+  // becomes its host (resolves with the sentinel so ui.js makes a null/create
+  // code). The default room just unlocks with its fixed code.
+  const host = () => {
+    if (unlocked) return;
+    unlocked = true;
+    mount.hidden = true;
+    resolveFn(HOST_UNLOCK);
+  };
+  const playDefault = () => finish(DEFAULT_ROOM, true);
 
-  renderLock(mount, opts.reason || null);
+  renderLock(mount, opts.reason || null, { onHost: host, onDefault: playDefault, finish });
 
   // A forced lock (re-lock after a server join error) skips the auto-unlock:
   // the stored code and the URL's ?c= are exactly what the server just
   // rejected, so only an explicit unlock() may pass.
   if (opts.forceLock) {
-    return { promise, unlock: (code) => finish(code, true) };
+    return { promise, unlock: (code) => finish(code, true), host, playDefault };
   }
 
   const urlCode = codeFromUrl();
@@ -98,12 +117,15 @@ export function initGate(mount, opts = {}) {
   else if (urlCode) {
     validate(urlCode).then((r) => finish(r.ok ? urlCode : null, r.ok));
   }
-  return { promise, unlock: (code) => finish(code, true) };
+  return { promise, unlock: (code) => finish(code, true), host, playDefault };
 }
 
 // reason: an optional pre-shown error line (a join was attempted and the
 // server refused it — "That room is over.", "That room is full.", etc.).
-function renderLock(mount, reason) {
+// actions: { onHost, onDefault, finish } — the unlock callbacks, closed over in
+// initGate (renderLock has no other reach into them).
+function renderLock(mount, reason, actions = {}) {
+  const { onHost, onDefault, finish } = actions;
   mount.hidden = false;
   mount.innerHTML = `
     <div class="gate-card">
@@ -116,8 +138,13 @@ function renderLock(mount, reason) {
       <input id="gate-code" class="gate-input" type="text" autocomplete="off"
              spellcheck="false" placeholder="e.g. ABC12345" />
       <button id="gate-unlock" class="btn btn-primary gate-btn">Unlock</button>
+      <div class="gate-div"><span>or</span></div>
+      <button id="gate-host" class="btn gate-btn" type="button">🥜 Host a new game</button>
+      <button id="gate-peanuts" class="btn gate-btn" type="button">
+        🥜 Play the default room (peanuts)
+      </button>
       <p class="gate-hint">
-        Codes are 8+ characters. Friends get one from the host of a game.
+        Codes are 8+ characters. Or host your own game — no code needed.
       </p>
       <button id="gate-rules" class="gate-rules" type="button">How to play?</button>
       <p class="gate-error" hidden>That code didn't work — check with your host.</p>
@@ -125,6 +152,8 @@ function renderLock(mount, reason) {
 
   const input = mount.querySelector('#gate-code');
   const btn = mount.querySelector('#gate-unlock');
+  const hostBtn = mount.querySelector('#gate-host');
+  const peanutsBtn = mount.querySelector('#gate-peanuts');
   const err = mount.querySelector('.gate-error');
   const rulesBtn = mount.querySelector('#gate-rules');
   rulesBtn.addEventListener('click', () => {
@@ -140,7 +169,7 @@ function renderLock(mount, reason) {
   const tryCode = async () => {
     const code = input.value.trim();
     const r = await validate(code);
-    if (r.ok) {
+    if (r.ok && finish) {
       err.hidden = true;
       finish(code, true);
     } else {
@@ -151,5 +180,7 @@ function renderLock(mount, reason) {
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') tryCode();
   });
+  if (onHost) hostBtn.addEventListener('click', () => { err.hidden = true; onHost(); });
+  if (onDefault) peanutsBtn.addEventListener('click', () => { err.hidden = true; onDefault(); });
   input.focus();
 }

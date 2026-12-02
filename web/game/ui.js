@@ -15,7 +15,7 @@ import {
   renderBoard, renderReserves, spinDice, setDice, playerScore,
   RESOURCE_META, resourceIcon,
 } from './render.js';
-import { initGate } from './gate.js';
+import { initGate, HOST_UNLOCK } from './gate.js';
 
 // ---- config ------------------------------------------------------------------
 const PLAYER_COLORS = ['#e0392b', '#2b6ce0', '#3aa03a', '#e0b42b'];
@@ -60,6 +60,12 @@ let shareBuilt = false;    // the "share this link" box is in the DOM
 // form). Online Start/Play-again joins with it; cleared after a game ends
 // so "play again" opens a fresh room.
 let gateCode = null;
+
+// The gate can unlock in host mode (no share code). Map its sentinel to null so
+// netSession() creates a fresh room (we become the host) instead of joining.
+function gateResultToCode(code) {
+  return code === HOST_UNLOCK ? null : code;
+}
 
 // Session mode: `?local=1` (or the `?play=1` dev shortcut) plays entirely in
 // the browser (localSession, no server); anything else is the networked
@@ -877,7 +883,7 @@ function relockGate(reason) {
   show('setup'); // hide game/win behind the gate
   const gate = initGate($('#gate'), { forceLock: true, reason: GATE_REASONS[reason] || null });
   gate.promise.then((code) => {
-    gateCode = code;
+    gateCode = gateResultToCode(code);
     afterGate();
   });
 }
@@ -1032,7 +1038,7 @@ function boot() {
   // gate: only reveal the game after a code
   // (?play=1 / ?local=1 are dev shortcuts — jump straight into a fresh local game)
   initGate($('#gate')).promise.then((code) => {
-    gateCode = code;
+    gateCode = gateResultToCode(code);
     afterGate();
   });
 }

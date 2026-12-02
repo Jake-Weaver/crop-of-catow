@@ -33,6 +33,16 @@ export function newCode(len = 8) {
   return out;
 }
 
+// The always-on "default" room: anyone can join it by this fixed code. The
+// first person to open it hosts a fresh standard game vs these bots; later
+// joins of the same code find it already running and join it.
+const DEFAULT_ROOM_CODE = 'PEANUTS';
+const DEFAULT_ROOM_BOTS = [
+  { name: 'Barnaby', personality: 'balanced', level: 'easy' },
+  { name: 'Pepper', personality: 'aggressive', level: 'easy' },
+  { name: 'Waldo', personality: 'cautious', level: 'medium' },
+];
+
 function send(ws, obj) {
   if (ws.readyState === 1) ws.send(JSON.stringify(obj));
 }
@@ -105,7 +115,28 @@ export function startServer() {
           room.attach(ws, room.humans[0].name);
           send(ws, { type: 'room', code: room.code, state: room.game.state, you: 'h1' });
         } else if (msg.type === 'join') {
-          const room = rooms.get(String(msg.code || ''));
+          const codeStr = String(msg.code || '');
+          let room = rooms.get(codeStr);
+          // Always-on default room: the first joiner hosts it (a fresh standard
+          // game vs the default bots under the fixed code). The joiner takes
+          // the host seat (h1) — mirror the create path's binding — then the
+          // bots play on. A later join of the same code finds it running and
+          // falls through to a normal late-join below.
+          if (!room && codeStr.toUpperCase() === DEFAULT_ROOM_CODE) {
+            const hostName = String(msg.name || 'Peanuts').trim().slice(0, 18) || 'Peanuts';
+            room = new Room({
+              code: DEFAULT_ROOM_CODE,
+              seed: 0,
+              map: 'standard',
+              hostName,
+              bots: DEFAULT_ROOM_BOTS,
+            });
+            rooms.set(DEFAULT_ROOM_CODE, room);
+            binding = { code: room.code, playerId: 'h1' };
+            room.attach(ws, hostName);
+            send(ws, { type: 'room', code: room.code, state: room.game.state, you: 'h1' });
+            return;
+          }
           if (!room) return send(ws, { type: 'error', error: 'no-such-room' });
           const name = String(msg.name || 'Player').trim().slice(0, 18);
           const existing = room.humans.find((h) => h.name === name);

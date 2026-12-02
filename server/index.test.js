@@ -138,6 +138,18 @@ const noRoom = await c.next();
 assert.equal(noRoom.type, 'error');
 assert.equal(noRoom.error, 'no-such-room');
 
+// The always-on "peanuts" default room: the first joiner (any case of the
+// fixed code) hosts a fresh standard game vs 3 bots and takes the host seat.
+const e = client();
+e.send({ type: 'join', code: 'peanuts', name: 'Sally' });
+const roomE = await e.next();
+assert.equal(roomE.type, 'room', 'peanuts first joiner gets {type:room}');
+assert.equal(roomE.code, 'PEANUTS', 'the default room uses the fixed code');
+assert.equal(roomE.you, 'h1', 'the first joiner is the host seat');
+assert.equal(roomE.state.players.length, 4, 'host + three default bots');
+// The host seat is now Sally's (the server renames h1 to the joiner).
+assert.equal(roomE.state.players.find((p) => p.id === 'h1').name, 'Sally');
+
 // Reconnect by name: a new socket with Fred's name re-attaches to h2.
 const d = client();
 d.send({ type: 'join', code: roomA.code, name: 'Fred' });
@@ -145,7 +157,7 @@ const rejoin = await d.next();
 assert.equal(rejoin.type, 'room');
 assert.equal(rejoin.you, 'h2', 'same-name join re-attaches the same seat');
 
-for (const c2 of [a, b, c, d]) c2.ws.close();
+for (const c2 of [a, b, c, d, e]) c2.ws.close();
 server.close();
 console.log('index.test.js: all green');
 process.exit(0);

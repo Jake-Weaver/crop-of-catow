@@ -92,6 +92,14 @@ html, body {
 }
 .gate-input:focus { outline: none; border-color: var(--tan); }
 .gate-btn { width: 100%; margin-top: 12px; padding: 10px; font-size: 16px; }
+.gate-div {
+  display: flex; align-items: center; margin-top: 14px;
+  color: var(--ink-soft); font-size: 12px; text-transform: lowercase;
+}
+.gate-div::before, .gate-div::after {
+  content: ''; flex: 1; height: 1px; background: var(--line);
+}
+.gate-div span { padding: 0 10px; }
 .gate-hint { color: var(--ink-soft); font-size: 12px; margin-top: 14px; line-height: 1.5; }
 .gate-rules {
   margin-top: 14px; background: none; border: none; cursor: pointer;
