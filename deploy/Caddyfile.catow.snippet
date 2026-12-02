@@ -23,5 +23,9 @@ handle /catow/ws {
 handle_path /catow/* {
 	root * /opt/crop-of-catow/web
 	try_files {path} /index.html
+	# Always revalidate (ETag -> 304 when unchanged, fresh bytes when the game
+	# is redeployed). Without this the browser heuristically caches the module
+	# scripts and keeps showing an OLD build after a deploy.
+	header Cache-Control no-cache
 	file_server
 }
