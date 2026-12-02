@@ -13,7 +13,7 @@ on cropofnow.com: `https://cropofnow.com/catow?c=<CODE>`.
 No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
 
 ## Build stages (in order)
-1. [ ] **Engine + Maps + Mods** — `web/game/engine.js`, `maps.js`, `mods.js` + `engine.test.js`
+1. [x] **Engine + Maps + Mods** — `web/game/engine.js`, `maps.js`, `mods.js` + `engine.test.js`
 2. [ ] **Bots** — `web/game/bots.js` (server-side, 3 personalities, adjustable count + difficulty)
 3. [ ] **UI + visuals + gate** — `web/index.html`, `ui.js`, `render.js`, `gate.js`, `styles.css`
 4. [ ] **Real-time backend + deploy artifacts** — `server/` (Node+ws), `web/game/net.js`, `deploy/*`
@@ -43,4 +43,4 @@ No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
 
 ## Status
 - [x] scaffold: repo dir, `.gitignore`, `README.md` (If it breaks), `STATE.md`
-- **Next:** stage 1 — engine + maps + mods
+- **Next:** stage 2 — bots (`web/game/bots.js`, 3 personalities, adjustable count + difficulty)

@@ -1,0 +1,8 @@
+{
+  "name": "crop-of-catow",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node web/game/engine.test.js"
+  }
+}
