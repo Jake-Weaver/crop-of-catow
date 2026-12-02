@@ -14,6 +14,8 @@
 [Unit]
 Description=Crop of Catow - git pull main + restart catow-ws when server/ changed
 
+# Launched via `bash` so the deploy works even if a re-clone drops pull.sh's
+# execute bit (a 203/EXEC from a non-executable ExecStart target).
 [Service]
 User=bobweaver
-ExecStart=/opt/crop-of-catow/deploy/pull.sh
+ExecStart=/usr/bin/bash /opt/crop-of-catow/deploy/pull.sh
