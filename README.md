@@ -1,0 +1,71 @@
+# Crop of Catow
+
+A free, online, multi-player Catan/Colonist-style board game — **peanuts instead of wheat** — with
+bots, multiple maps, a live mod panel, and real-time online play.
+
+**IP (hard rule):** original name + resource set (sheep, brick, wood, **peanuts**, ore, desert).
+No "Catan" name/art, no *Peanuts*-comic IP (per the cropofnow brand rule).
+
+## Where it lives
+A hidden, share-code-gated link on cropofnow.com:
+
+```
+https://cropofnow.com/catow?c=<CODE>
+```
+
+Not linked from the cropofnow site, `robots` noindex, and behind an 8-char share code — so it's not
+publicly discoverable, but you can hand codes to friends. `https://cropofnow.com/catow` (no code) shows
+a lock screen.
+
+## Stack
+- **Frontend:** plain static HTML/CSS/vanilla JS (no build step) in `web/`.
+- **Backend:** a small Node.js **websocket** server (`server/`) that owns each game room —
+  authoritative state, bot turns, share codes.
+- **Hosting:** netcup VPS `bobweaver-vps`. Caddy serves the static `web/` at `/catow` and
+  reverse-proxies `/catow/ws` to the Node server. A systemd pull timer keeps `/opt/crop-of-catow` on `main`.
+
+## Layout
+| Path | What |
+|---|---|
+| `web/index.html`, `web/styles.css` | Game UI + brand styling |
+| `web/game/engine.js` | Deterministic rules: board, dice, production, building, trade, robber, 10-pt win |
+| `web/game/maps.js` | 3+ seeded map archetypes (standard / long-coast / desert-heavy) |
+| `web/game/mods.js` | Mod config + presets (trade ratios, +peanuts, robber luck, start, target) |
+| `web/game/bots.js` | 3 bot personalities, run server-side |
+| `web/game/{ui,render,net,gate}.js` | Rendering, websocket client, share-code gate |
+| `server/index.js` + `package.json` | ws rooms, authoritative loop, bot timers, `/health` |
+| `deploy/` | systemd units, Caddy snippet, deploy steps |
+| `STATE.md` | Build blueprint + status (read first) |
+
+## Play
+1. Open your code link (or `cropofnow.com/catow` to enter a code).
+2. Add humans (name + color) and/or bots (pick personality + count).
+3. Pick a map + mods, hit start. Real-time via the room code; solo = you vs bots.
+
+## If it breaks
+
+**What runs:** a systemd pull timer (`crop-of-catow-pull.timer`, every 1 min) runs
+`crop-of-catow-pull.service` as user `bobweaver`: `git -C /opt/crop-of-catow pull --ff-only`.
+A `catow-ws.service` runs the Node websocket server on `127.0.0.1:3101`. Caddy serves
+`/opt/crop-of-catow/web` at `cropofnow.com/catow` and proxies `cropofnow.com/catow/ws` to the server.
+
+**Where to look first (`ssh bobweaver-vps`)**
+```
+systemctl status catow-ws.service crop-of-catow-pull.timer caddy
+journalctl -u catow-ws.service -n 40            # ws server / node errors
+journalctl -u crop-of-catow-pull.service -n 20  # pull errors
+sudo -u bobweaver git -C /opt/crop-of-catow log -1
+```
+Run git in `/opt/crop-of-catow` **as `bobweaver`** (root → "dubious ownership").
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Push didn't show up | Pull refused (`--ff-only` + local edits/divergence) | `sudo -u bobweaver git -C /opt/crop-of-catow status`; `git reset --hard origin/main` as bobweaver |
+| Game loads but no multiplayer / "can't connect" | `catow-ws.service` down or Caddy `/catow/ws` proxy missing | `systemctl restart catow-ws`; confirm Caddy `handle /catow/ws` → `reverse_proxy 127.0.0.1:3101` |
+| Port 3101 already in use | Another service grabbed it | Pick a new port, update `server` + Caddy snippet together |
+| Whole site down / cert error | Caddy or Let's Encrypt issue | `systemctl restart caddy`; check DNS still points at the VPS |
+| Lock screen won't open a code | Code typo, or room code not issued by the server | Re-open the exact code link you were sent |
+
+**Re-deploy by hand:** `sudo systemctl start crop-of-catow-pull.service` (or just push to `main`).
+**Restart ws:** `sudo systemctl restart catow-ws`. **Don'ts:** this repo is the only source — never
+edit files on the server; Caddy is the single public entry (check `PORTS.md` before any change).
