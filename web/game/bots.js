@@ -1,0 +1,393 @@
+// Crop of Catow — server-side bot AI (stage 2).
+//
+// Vanilla ESM, no DOM/browser globals: loads in Node (server + tests) and in
+// the browser in case a local-solo mode appears later.
+//
+// Determinism: ALL randomness comes from the game's injected RNG
+// (mulberry32(seed) in maps.js). This module never calls Math.random(), so
+// (seed + bot config + action history) fully determines the next action.
+//
+// Public surface:
+//   PERSONALITIES             { aggressive, balanced, cautious } (name -> blurb)
+//   listPersonalities()      -> ['aggressive','balanced','cautious']
+//   LEVELS                   ['easy','medium','hard']
+//   newBot(name, personality, level) -> { name, personality, level }
+//   chooseBotAction(bot, game) -> ONE engine action for the bot's current turn:
+//     { type:'roll' } | { type:'moveRobber', hex } | { type:'build', kind, cell }
+//     | { type:'buy', offer, demand } | { type:'trade', with, offer, demand }
+//     | { type:'pass' }
+//     The bot operates on the CURRENT player (game.state.players[state.turn]) —
+//     the server calls it only when it is the bot's turn.
+//   runBotTurn(bot, game, cap?) -> convenience loop: roll -> actions -> pass.
+//     Applies each action via game.applyAction; returns game.state; stops when
+//     the turn ends (pass) or a winner is set.
+//
+// Deadlock-avoidance (the proven pattern from engine.test.js): expand
+// settlements up to ~settleMax (per personality, 3-5) to diversify income,
+// then convert to cities / build knights, and use bank trades to fill gaps.
+// A bot that can afford nothing passes the turn instead of stalling.
+
+import { RESOURCES } from './maps.js';
+import { BUILD_COSTS } from './engine.js';
+
+// ---- personalities ---------------------------------------------------------
+// Personality weights tune one shared value function:
+//   points    — value of score-producing buildings (settlement/city)
+//   income    — value of production quality at a build site
+//   diversity — value of touching many distinct resources (anti-starvation)
+//   road      — value of road-building / longest-road progress
+//   army      — value of knights (largest-army bonus)
+//   settleMax — settlements before converting to cities (deadlock pattern)
+export const PERSONALITIES = {
+  aggressive: 'Runs to the win: rushes settlements and cities, grabs income to afford builds, ignores army/roads.',
+  balanced: 'The smart default: mixes income, building, a bit of army and road.',
+  cautious: 'Plays safe: diversifies income first, banks before big builds, chases longest-road + army bonuses.',
+};
+
+export function listPersonalities() {
+  return Object.keys(PERSONALITIES);
+}
+
+export const LEVELS = ['easy', 'medium', 'hard'];
+
+const TARGETS = {
+  aggressive: { points: 1.6, income: 0.6, diversity: 0.5, road: 0, army: 0, settleMax: 3, settleGate: 0.5 },
+  balanced: { points: 1.0, income: 1.0, diversity: 1.0, road: 0.8, army: 0.8, settleMax: 4, settleGate: 0.5 },
+  // After the expansion phase cautious stops expanding (settleGate ~ 0) and
+  // grinds longest-road + army instead of more settlements.
+  cautious: { points: 0.9, income: 1.3, diversity: 1.4, road: 1.2, army: 1.3, settleMax: 5, settleGate: 0.15 },
+};
+// Any build beats hoarding cards (hoarding risks the 7-card discard), so the
+// build bar is low; trades/buys only fire when clearly favorable (higher bar).
+const BUILD_THRESHOLD = 1;
+
+// How "hot" each tile number is for production (3-9 the most, 2/12 the least).
+const NUM_W = { 2: 0.2, 3: 1, 4: 1, 5: 1, 6: 1, 8: 1, 9: 1, 10: 0.5, 11: 0.5, 12: 0.2 };
+const DESERT = 'DESERT';
+
+export function newBot(name, personality = 'balanced', level = 'medium') {
+  if (!PERSONALITIES[personality]) personality = 'balanced';
+  if (!LEVELS.includes(level)) level = 'medium';
+  return { name: String(name || 'Bot'), personality, level };
+}
+
+// ---- small shared helpers ---------------------------------------------------
+function hasAll(res, cost) {
+  for (const k of Object.keys(cost)) if ((res[k] || 0) < cost[k]) return false;
+  return true;
+}
+
+// Hex income weight for production.
+function hexWeight(h) {
+  if (h.resource === DESERT || !h.number) return 0;
+  return NUM_W[h.number] != null ? NUM_W[h.number] : 0.3;
+}
+
+// { quality, distinct } of the production a vertex controls.
+function vertexIncome(game, v) {
+  const s = game.state;
+  let quality = 0;
+  const set = new Set();
+  for (const hi of s.vertices[v].hexes) {
+    const h = s.hexes[hi];
+    quality += hexWeight(h);
+    if (h.resource !== DESERT) set.add(h.resource);
+  }
+  return { quality, distinct: set.size };
+}
+
+function vertexPorts(game, v) {
+  const s = game.state;
+  const ports = [];
+  for (const hi of s.vertices[v].hexes) for (const pt of s.hexes[hi].ports) ports.push(pt);
+  return ports;
+}
+
+function controlsPort(game, p, pred) {
+  const s = game.state;
+  for (const h of s.hexes) {
+    if (!h.ports.some(pred)) continue;
+    const onIt = s.hexVertices[h.index].some((v) => p.settlements.includes(v) || p.cities.includes(v));
+    if (onIt) return true;
+  }
+  return false;
+}
+
+// Buying one more of resource B makes some build affordable? (Lookahead.)
+// Returns the best unlocked kind (by UNLOCK_BONUS) or null.
+const UNLOCK_BONUS = { city: 14, knight: 12, settlement: 12, road: 4 };
+function unlocksBuild(game, p, B) {
+  const have = p.resources;
+  const haveB = have[B] || 0;
+  let best = null;
+  for (const kind of Object.keys(BUILD_COSTS)) {
+    const cost = BUILD_COSTS[kind];
+    const need = cost[B];
+    if (!need || haveB >= need) continue; // already have enough (or no need)
+    if (haveB + 1 < need) continue; // one unit doesn't fill the gap
+    let ok = true;
+    for (const k of Object.keys(cost)) if (k !== B && (have[k] || 0) < cost[k]) { ok = false; break; }
+    if (ok && (UNLOCK_BONUS[kind] || 0) > (UNLOCK_BONUS[best] || 0)) best = kind;
+  }
+  return best;
+}
+
+function costOf(action) {
+  if (action.type === 'build') {
+    const c = BUILD_COSTS[action.kind] || {};
+    return Object.values(c).reduce((n, v) => n + v, 0);
+  }
+  return Object.values(action.offer || {}).reduce((n, v) => n + v, 0);
+}
+
+// ---- per-kind values ---------------------------------------------------------
+function settlementValue(bot, game, p, v) {
+  const T = TARGETS[bot.personality];
+  const s = game.state;
+  const info = vertexIncome(game, v);
+  let val = 8 * T.points;
+  val += info.quality * 2 * T.income;
+  val += info.distinct * 2.5 * T.diversity;
+  const own = new Set(p.settlements.concat(p.cities));
+  const adj = s.vertexAdj[v] || [];
+  val += adj.filter((u) => own.has(u)).length * 2 * T.road; // extend toward a chain
+  val += adj.filter((u) => {
+    return !s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u));
+  }).length * 1 * T.road; // open neighbors = future freedom
+  if (bot.level === 'hard') {
+    // Port awareness: a build on a port hex buys cheaper trades.
+    for (const pt of vertexPorts(game, v)) val += pt.kind === 'any' ? 5 : 3;
+  }
+  // Deadlock-avoidance phase gate: expand first, then convert/switch strategy.
+  const have = p.settlements.length;
+  return have < T.settleMax ? val * 1.25 : val * T.settleGate;
+}
+
+function cityValue(bot, game, p, v) {
+  const T = TARGETS[bot.personality];
+  let val = 10 * T.points; // +1 VP plus doubled production at the vertex
+  val += vertexIncome(game, v).quality * 1.5 * T.income;
+  if (bot.level === 'hard') {
+    for (const pt of vertexPorts(game, v)) val += pt.kind === 'any' ? 4 : 2;
+  }
+  // Don't convert income diversifiers before the expansion phase is done.
+  return p.settlements.length < T.settleMax ? val * 0.45 : val;
+}
+
+function roadValue(bot, game, p, e) {
+  const T = TARGETS[bot.personality];
+  // Simulate adding the edge (restored before return).
+  let after = 0, before = 0;
+  p.roads.push(e);
+  after = game._longestRoadLength(p);
+  p.roads.pop();
+  before = game._longestRoadLength(p);
+  let val = (after - before) * 4 * T.road;
+  if (after >= 5) val += 20 * T.road; // longest-road bonus in reach
+  else if (after === 4) val += 6 * T.road; // one from it
+  return val;
+}
+
+function knightValue(bot, game, p) {
+  const T = TARGETS[bot.personality];
+  const s = game.state;
+  let base;
+  if (p.army === 2) {
+    const top = Math.max(...s.players.map((q) => q.army));
+    base = top <= 2 ? 22 : 12; // reaching 3 = largest-army bonus
+  } else if (p.army >= 3) base = 4; // safety, no extra VP
+  else base = 12; // investment: defense now, largest-army later
+  return base * T.army;
+}
+
+function buyValue(game, p, offer, demand) {
+  const A = Object.keys(offer)[0];
+  const B = Object.keys(demand)[0];
+  const haveA = p.resources[A] || 0;
+  const haveB = p.resources[B] || 0;
+  const unlock = unlocksBuild(game, p, B);
+  // If the buy completes a build, its value IS that build's value; otherwise
+  // plain scarcity. (Stacking both double-counts the usefulness of B.)
+  let val = unlock ? UNLOCK_BONUS[unlock] : Math.max(0, 3 - haveB) * 3;
+  val -= Math.max(0, 2 - haveA) * 2; // don't drain a resource we still need
+  return val;
+}
+
+// ---- synthesized player-to-player trades (not in legalActions) --------------
+// The engine's playerTrade has no ratio rule and no accept step: a 1-for-1 swap
+// is always worth more than the 2:1 bank. Offer only true surplus for a
+// resource we have zero of: more than the cost of ANY single build, so we
+// never trade away a resource an affordable build needs. Legality is
+// pre-validated (both sides hold enough).
+const MAX_NEED = {};
+for (const k of RESOURCES) {
+  MAX_NEED[k] = Math.max(...Object.values(BUILD_COSTS).map((c) => c[k] || 0));
+}
+
+function playerTrades(bot, game, p) {
+  if (bot.level === 'easy') return [];
+  const s = game.state;
+  const out = [];
+  for (const q of s.players) {
+    if (q.id === p.id) continue;
+    for (const B of RESOURCES) {
+      const haveB = p.resources[B] || 0;
+      if (haveB !== 0) continue; // only when truly missing it
+      if (!(q.resources[B] > 0)) continue; // they don't have it
+      for (const A of RESOURCES) {
+        if (A === B) continue;
+        if ((p.resources[A] || 0) <= MAX_NEED[A]) continue; // offer only surplus
+        out.push({
+          action: { type: 'trade', with: q.id, offer: { [A]: 1 }, demand: { [B]: 1 } },
+          value: 14 + (unlocksBuild(game, p, B) ? 8 : 0),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+// Port-aware bank trades a hard bot can do better than the base ratio
+// (matters when a mod raises tradeRatio, e.g. the hardMode preset).
+function portTrades(bot, game, p) {
+  if (bot.level !== 'hard') return [];
+  const s = game.state;
+  const ratio = s.mods.tradeRatio;
+  const out = [];
+  for (const A of RESOURCES) {
+    if ((p.resources[A] || 0) < 2) continue;
+    if (controlsPort(game, p, (pt) => pt.kind === 'ratio' && pt.resource === A) && 2 < ratio) {
+      for (const B of RESOURCES) {
+        if (B !== A) out.push({
+          action: { type: 'buy', offer: { [A]: 2 }, demand: { [B]: 1 } },
+          value: buyValue(game, p, { [A]: 2 }, { [B]: 1 }) + 4,
+        });
+      }
+    }
+    if ((p.resources[A] || 0) >= 3 && controlsPort(game, p, (pt) => pt.kind === 'any') && 3 < ratio) {
+      for (const B of RESOURCES) {
+        if (B !== A) out.push({
+          action: { type: 'buy', offer: { [A]: 3 }, demand: { [B]: 1 } },
+          value: buyValue(game, p, { [A]: 3 }, { [B]: 1 }) + 2,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+// ---- robber placement --------------------------------------------------------
+// The engine's robber steals one card from a random building on the hex, so:
+// sit on opponents' buildings (weighted by tile hotness), avoid our own.
+function pickRobberHex(bot, game) {
+  const s = game.state;
+  const p = s.players[s.turn];
+  if (bot.level === 'easy') return s.robberHex; // no-op park
+  const leader = s.players.reduce((a, b) => (game.score(b.id) > game.score(a.id) ? b : a));
+  let best = s.robberHex, bestV = -Infinity;
+  for (let hi = 0; hi < s.hexes.length; hi++) {
+    const h = s.hexes[hi];
+    const verts = s.hexVertices[hi];
+    let mine = 0, theirs = 0, leaderB = 0;
+    for (const vid of verts) {
+      for (const q of s.players) {
+        const n = (q.settlements.includes(vid) ? 1 : 0) + (q.cities.includes(vid) ? 2 : 0);
+        if (!n) continue;
+        if (q.id === p.id) mine += n;
+        else { theirs += n; if (q.id === leader.id) leaderB += n; }
+      }
+    }
+    let v = theirs * 6 * (0.5 + hexWeight(h));
+    if (mine > 0) v -= mine * 4;
+    if (bot.personality === 'aggressive' && leaderB > 0) v += leaderB * 3; // hit the threat
+    if (bot.personality === 'cautious' && theirs > 0) v += 1; // stop income, stay safe
+    if (v > bestV) { bestV = v; best = hi; }
+  }
+  return best;
+}
+
+// ---- main entry: one action ---------------------------------------------------
+// Trade/buy bar: a swap only fires when clearly favorable; lower it near the
+// win line so a bot that has "nothing great" still keeps moving toward the
+// finish instead of stalling.
+function tradeThreshold(bot, game, p) {
+  // Aggressive grabs income (buys that fill gaps) to keep affording builds.
+  if (bot.personality === 'aggressive') return 5;
+  // Others: trades only when clearly favorable; lower the bar near the win.
+  return game.score(p.id) >= game.state.mods.targetScore - 2 ? 5 : 10;
+}
+
+function pickBest(cands, hard) {
+  let best = null;
+  for (const c of cands) {
+    if (!best) { best = c; continue; }
+    const d = c.value - best.value;
+    const better = hard
+      ? d > 0 || (d === 0 && costOf(c.action) < costOf(best.action)) // greedy value-per-cost
+      : d > 0;
+    if (better) best = c;
+  }
+  return best;
+}
+
+export function chooseBotAction(bot, game) {
+  const s = game.state;
+  if (s.winner) return { type: 'pass' }; // defensive: nothing to do
+  const p = s.players[s.turn]; // the server only calls us on the bot's turn
+  if (!s.rolled) return { type: 'roll' };
+  if (s.robberPending) return { type: 'moveRobber', hex: pickRobberHex(bot, game) };
+
+  // easy: frequently pick a random legal build/trade instead of the best one.
+  const legal = game.legalActions(p.id).filter((a) => a.type === 'build' || a.type === 'buy');
+  if (bot.level === 'easy' && legal.length && game.rng() < 0.4) {
+    return legal[Math.floor(game.rng() * legal.length)];
+  }
+
+  // Candidates: builds from the engine's legal list, plus synthesized
+  // port trades (hard) and player trades (medium+).
+  const builds = [];
+  const trans = [];
+  for (const a of legal) {
+    if (a.type === 'build') {
+      let val;
+      if (a.kind === 'settlement') val = settlementValue(bot, game, p, a.cell);
+      else if (a.kind === 'city') val = cityValue(bot, game, p, a.cell);
+      else if (a.kind === 'road') val = roadValue(bot, game, p, a.cell);
+      else val = knightValue(bot, game, p);
+      builds.push({ action: a, value: val });
+    } else {
+      trans.push({ action: a, value: buyValue(game, p, a.offer, a.demand) });
+    }
+  }
+  for (const t of portTrades(bot, game, p)) trans.push(t);
+  const pt = playerTrades(bot, game, p);
+  if (pt.length) {
+    pt.sort((a, b) => b.value - a.value);
+    trans.push(pt[0]); // at most one player trade per decision
+  }
+
+  const hard = bot.level === 'hard';
+  const bestBuild = pickBest(builds, hard);
+  const bestTrade = pickBest(trans, hard);
+  const bOk = bestBuild && bestBuild.value >= BUILD_THRESHOLD;
+  const tOk = bestTrade && bestTrade.value >= tradeThreshold(bot, game, p);
+  if (bOk && tOk) return (bestTrade.value > bestBuild.value ? bestTrade : bestBuild).action;
+  if (bOk) return bestBuild.action;
+  if (tOk) return bestTrade.action;
+  return { type: 'pass' };
+}
+
+// ---- convenience: drive a whole turn ------------------------------------------
+export function runBotTurn(bot, game, cap = 40) {
+  let buys = 0;
+  for (let i = 0; i < cap; i++) {
+    if (game.state.winner) return game.state;
+    let act = chooseBotAction(bot, game);
+    if (act.type === 'buy' && ++buys > 3) act = { type: 'pass' }; // safety: no buy loops
+    game.applyAction(act);
+    if (act.type === 'pass') break; // turn ended
+  }
+  const s = game.state;
+  if (!s.winner && s.rolled) game.applyAction({ type: 'pass' }); // safety: end the turn
+  return s;
+}

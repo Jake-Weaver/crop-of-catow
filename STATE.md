@@ -14,7 +14,7 @@ No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
 
 ## Build stages (in order)
 1. [x] **Engine + Maps + Mods** — `web/game/engine.js`, `maps.js`, `mods.js` + `engine.test.js`
-2. [ ] **Bots** — `web/game/bots.js` (server-side, 3 personalities, adjustable count + difficulty)
+2. [x] **Bots** — `web/game/bots.js` + `bots.test.js` (server-side, 3 personalities × 3 levels, deterministic on the game's rng)
 3. [ ] **UI + visuals + gate** — `web/index.html`, `ui.js`, `render.js`, `gate.js`, `styles.css`
 4. [ ] **Real-time backend + deploy artifacts** — `server/` (Node+ws), `web/game/net.js`, `deploy/*`
 5. [ ] **VPS wiring (main thread, not a subagent)** — Caddy path, systemd, checkout, verify
@@ -31,6 +31,21 @@ No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
 - **room:** `{ code, seed, map, mods, players[], bots[], state, turn, winner }`
 - **mods:** `{ tradeRatio(2), extraPeanuts, robberLuck, startResources, targetScore }` + named presets.
 
+## WS / room protocol (canonical — stages 3 & 4 MUST match this exactly)
+- **Endpoint:** `wss://cropofnow.com/catow/ws` (Caddy proxies `/catow/ws` → `127.0.0.1:3101`).
+- **Rooms:** keyed by an 8-char `code`. The **host** creates a room; the server issues the `code`.
+  Friends open `cropofnow.com/catow?c=<CODE>` and join with that code.
+- **Client → server:**
+  - `{ type:"create", seed?, map, mods, host:{name,color}, bots:[{name,personality,level}] }` → host starts; reply `{ type:"room", code, state, you }` (`you` = host player id).
+  - `{ type:"join", code }` → join (if room exists, not full, not over); reply `{ type:"room", code, state, you }`; else `{ type:"error", error:"no-such-room" }`.
+  - `{ type:"action", action }` → one engine `action` for your turn; server validates + applies + broadcasts.
+- **Server → client:** `{ type:"room", code, state, you }` · `{ type:"state", state }` (full state after every applied action) · `{ type:"error", error }` · `{ type:"end" }` (when `state.winner` set).
+- **Authoritative turn loop (server owns the `Game`):** after each `state`, whose turn is it?
+  - **human** → wait for their `{type:"action"}`. **bot** → server calls `chooseBotAction(bot, game)` from `web/game/bots.js`, applies it, ~1.2s delay.
+  - On a 7 / `robberPending`, the current human must `moveRobber` before building (engine enforces).
+- **State:** always the engine's plain-JSON `state` (round-trips losslessly); clients render it verbatim.
+- **Reconnect:** `{type:"join", code}` returns the current `state`; no message log needed (full-state broadcast).
+
 ## Rules / constraints
 - **Frontend:** vanilla JS, **no build step**. Files served statically from `web/`.
 - **Backend:** Node + `ws` (add `express` only for a `/health` GET). **Authoritative:** the server
@@ -43,4 +58,7 @@ No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
 
 ## Status
 - [x] scaffold: repo dir, `.gitignore`, `README.md` (If it breaks), `STATE.md`
-- **Next:** stage 2 — bots (`web/game/bots.js`, 3 personalities, adjustable count + difficulty)
+- **Next:** stage 3 — UI + visuals + gate (`web/index.html`, `ui.js`, `render.js`, `gate.js`, `styles.css`)
+  - Stage 3 and stage 4 can run in parallel once VRAM allows: both only need the engine (stage 1)
+    and the WS protocol (pinned above), and stage 2's bot API is now fixed
+    (`chooseBotAction(bot, game)` / `runBotTurn(bot, game)` in `web/game/bots.js`).

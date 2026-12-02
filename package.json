@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node web/game/engine.test.js"
+    "test": "node web/game/engine.test.js",
+    "test:bots": "node web/game/bots.test.js"
   }
 }
