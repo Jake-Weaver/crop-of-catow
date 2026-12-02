@@ -32,7 +32,8 @@ a lock screen.
 | `web/game/maps.js` | 3+ seeded map archetypes (standard / long-coast / desert-heavy) |
 | `web/game/mods.js` | Mod config + presets (trade ratios, +peanuts, robber luck, start, target) |
 | `web/game/bots.js` | 3 bot personalities, run server-side |
-| `web/game/{ui,render,net,gate}.js` | Rendering, websocket client, share-code gate |
+| `web/game/{ui,render,gate}.js` | UI + game loop, SVG board rendering, share-code gate (stage 3) |
+| `web/game/session.js` | `localSession` game-driver (stage 3) — the seam stage 4's `net.js` (websocket client) drops in behind |
 | `server/index.js` + `package.json` | ws rooms, authoritative loop, bot timers, `/health` |
 | `deploy/` | systemd units, Caddy snippet, deploy steps |
 | `STATE.md` | Build blueprint + status (read first) |

@@ -1,0 +1,760 @@
+// Crop of Catow — controller (stage 3).
+//
+// Wires setup (players + bots + map + mods), the local game loop via a
+// *session* (session.js — stage 4 swaps in a netSession), the action bar,
+// and the win screen. The UI only talks to `session` + engine state (no
+// direct Game access), so a networked session is a drop-in.
+
+import { Game, BUILD_COSTS } from './engine.js';
+import { ARCHETYPES } from './maps.js';
+import { getMods, mergeMods, DEFAULT_MODS, PRESETS } from './mods.js';
+import { listPersonalities, PERSONALITIES, LEVELS } from './bots.js';
+import { localSession } from './session.js';
+import {
+  renderBoard, renderReserves, spinDice, setDice, playerScore,
+  RESOURCE_META, resourceIcon,
+} from './render.js';
+import { initGate } from './gate.js';
+
+// ---- config ------------------------------------------------------------------
+const PLAYER_COLORS = ['#e0392b', '#2b6ce0', '#3aa03a', '#e0b42b'];
+const MAX_PLAYERS = 4;
+
+const MAP_DESC = {
+  standard: 'The classic 19-hex island — four ports (two 3:1, two 2:1). Balanced play.',
+  'long-coast': 'Five ports (two 3:1, three 2:1) and a longer coastline — cheap trading rewards coast builders.',
+  'desert-heavy': 'Two or three deserts and only three ports — a dry, tight island.',
+};
+
+const PRESET_LABELS = {
+  classic: 'Classic',
+  peanutBoom: 'Peanut Boom (+peanuts, big start)',
+  hardMode: 'Hard Mode (win at 12, 3:1 trades)',
+  quickGame: 'Quick Game (win at 6)',
+};
+
+// ---- module state -------------------------------------------------------------
+let config = {
+  players: [{ name: 'You' }],
+  bots: [{ name: 'Bot 1', personality: 'balanced', level: 'medium' }],
+  map: 'standard',
+  mods: { ...DEFAULT_MODS, startResources: { ...DEFAULT_MODS.startResources } },
+  seed: 1,
+};
+let session = null;
+let state = null;          // current engine state
+let mode = null;           // null | 'build' | 'robber'
+let buildKind = null;      // 'settlement' | 'city' | 'road'
+let lastRollKey = '';
+let unsub = null;
+
+// ---- tiny DOM helpers ----------------------------------------------------------
+const $ = (sel) => document.querySelector(sel);
+function el(tag, cls, html) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (html != null) n.innerHTML = html;
+  return n;
+}
+function show(screenId) {
+  for (const id of ['setup', 'game', 'win']) $('#' + id).hidden = id !== screenId;
+}
+let toastTimer = null;
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+}
+
+// ---- rules helpers (pure over state — same for a net session) ------------------
+function afford(res, cost) {
+  for (const k of Object.keys(cost)) if ((res[k] || 0) < cost[k]) return false;
+  return true;
+}
+function vertexOccupants(s, v) {
+  return s.players.reduce(
+    (n, p) => n + (p.settlements.includes(v) ? 1 : 0) + (p.cities.includes(v) ? 1 : 0), 0
+  );
+}
+function vertexFreeForSettlement(s, v) {
+  if (vertexOccupants(s, v) >= 2) return false;
+  const adj = s.vertexAdj[v] || [];
+  return !adj.some((u) => s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u)));
+}
+function legalSpots(s, me) {
+  const out = { vertices: new Set(), edges: new Set() };
+  if (!afford(me.resources, BUILD_COSTS.settlement)) return out;
+  for (let v = 0; v < s.vertices.length; v++) if (vertexFreeForSettlement(s, v)) out.vertices.add(v);
+  if (afford(me.resources, BUILD_COSTS.road)) {
+    for (let e = 0; e < s.edges.length; e++) {
+      const ed = s.edges[e];
+      if (me.roads.includes(e)) continue;
+      const owned =
+        me.settlements.includes(ed.a) || me.cities.includes(ed.a) ||
+        me.settlements.includes(ed.b) || me.cities.includes(ed.b);
+      if (owned) out.edges.add(e);
+    }
+  }
+  return out;
+}
+function meOf(s) {
+  return s.players[s.turn];
+}
+function isMyTurn() {
+  return state && meOf(state).id === session.you;
+}
+function controlsPort(s, p, pred) {
+  for (const h of s.hexes) {
+    if (!h.ports.some(pred)) continue;
+    const onIt = s.hexVertices[h.index].some((v) => p.settlements.includes(v) || p.cities.includes(v));
+    if (onIt) return true;
+  }
+  return false;
+}
+
+// ---- setup screen ----------------------------------------------------------------
+function buildSetup() {
+  const playersBox = $('#players-box');
+  const botsBox = $('#bots-box');
+  playersBox.innerHTML = '';
+  botsBox.innerHTML = '';
+
+  config.players.forEach((p, i) => {
+    const row = el('div', 'setup-row');
+    const dot = el('span', 'color-dot', null);
+    dot.style.background = PLAYER_COLORS[i % PLAYER_COLORS.length];
+    const name = el('input', 'input name-input');
+    name.value = p.name || '';
+    name.placeholder = 'Player ' + (i + 1);
+    name.maxLength = 18;
+    name.addEventListener('input', () => (p.name = name.value.trim()));
+    row.append(dot, name);
+    if (i > 0) {
+      const rm = el('button', 'icon-btn', '✕');
+      rm.title = 'Remove player';
+      rm.addEventListener('click', () => {
+        config.players.splice(i, 1);
+        buildSetup();
+      });
+      row.append(rm);
+    }
+    playersBox.append(row);
+  });
+
+  config.bots.forEach((b, i) => {
+    const row = el('div', 'setup-row');
+    const name = el('input', 'input name-input');
+    name.value = b.name || '';
+    name.placeholder = 'Bot ' + (i + 1);
+    name.maxLength = 18;
+    name.addEventListener('input', () => (b.name = name.value.trim()));
+    const pers = el('select', 'select');
+    for (const key of listPersonalities()) {
+      const o = el('option', null, PERSONALITIES[key]);
+      o.value = key;
+      pers.append(o);
+    }
+    pers.value = b.personality;
+    pers.title = PERSONALITIES[b.personality];
+    pers.addEventListener('change', () => (b.personality = pers.value));
+    const lvl = el('select', 'select');
+    for (const L of LEVELS) {
+      const o = el('option', null, L);
+      o.value = L;
+      lvl.append(o);
+    }
+    lvl.value = b.level;
+    lvl.addEventListener('change', () => (b.level = lvl.value));
+    row.append(name, pers, lvl);
+    const rm = el('button', 'icon-btn', '✕');
+    rm.title = 'Remove bot';
+    rm.addEventListener('click', () => {
+      config.bots.splice(i, 1);
+      buildSetup();
+    });
+    row.append(rm);
+    botsBox.append(row);
+  });
+
+  // add buttons (cap total at 4)
+  const addH = $('#add-human');
+  addH.disabled = config.players.length + config.bots.length >= MAX_PLAYERS;
+  const addB = $('#add-bot');
+  addB.disabled = config.players.length + config.bots.length >= MAX_PLAYERS;
+}
+
+function buildMapCards() {
+  const box = $('#map-cards');
+  box.innerHTML = '';
+  for (const m of ARCHETYPES) {
+    const card = el('div', 'map-card' + (config.map === m ? ' selected' : ''));
+    card.innerHTML = `<b>${m.replace('-', ' ')}</b><small>${MAP_DESC[m]}</small>`;
+    card.addEventListener('click', () => {
+      config.map = m;
+      buildMapCards();
+      updatePreview();
+    });
+    box.append(card);
+  }
+}
+
+function buildModPanel() {
+  const box = $('#mod-panel');
+  const m = config.mods;
+  box.innerHTML = `
+    <div class="preset-row" id="preset-row"></div>
+    <div class="mod-grid">
+      <label>Trade ratio <input id="m-tradeRatio" type="number" min="1" max="6" value="${m.tradeRatio}"></label>
+      <label>Target score <input id="m-targetScore" type="number" min="1" max="30" value="${m.targetScore}"></label>
+      <label>Robber luck <span class="mod-note">0–1</span>
+        <input id="m-robberLuck" type="range" min="0" max="1" step="0.05" value="${m.robberLuck}">
+        <b id="m-robberLuck-val">${m.robberLuck}</b></label>
+      <label class="check"><input id="m-extraPeanuts" type="checkbox" ${m.extraPeanuts ? 'checked' : ''}> +3 peanuts to everyone's start</label>
+      <div class="start-res">
+        <span class="mod-note">Start resources</span>
+        ${RESOURCE_META.map((r) =>
+          `<span title="${r.label}">${resourceIcon(r.key, 16)}<input id="m-start-${r.key}" type="number" min="0" max="7" value="${(m.startResources[r.key] || 0)}"></span>`
+        ).join('')}
+      </div>
+      <div class="seed-row">
+        <label>Board seed <input id="m-seed" type="number" min="1" max="999999" value="${config.seed}"></label>
+        <button id="m-reshuffle" class="btn">Reshuffle board</button>
+      </div>
+      <div class="saved-row">
+        <input id="preset-name" class="input" placeholder="Preset name" maxlength="24">
+        <button id="preset-save" class="btn">Save preset</button>
+        <div id="saved-presets" class="saved-list"></div>
+      </div>
+    </div>`;
+
+  const apply = (silent) => {
+    const next = mergeMods({
+      tradeRatio: Number(box.querySelector('#m-tradeRatio').value),
+      targetScore: Number(box.querySelector('#m-targetScore').value),
+      robberLuck: Number(box.querySelector('#m-robberLuck').value),
+      extraPeanuts: box.querySelector('#m-extraPeanuts').checked,
+      startResources: Object.fromEntries(
+        RESOURCE_META.map((r) => [r.key, Number(box.querySelector('#m-start-' + r.key).value)])
+      ),
+    });
+    config.mods = next;
+    box.querySelector('#m-robberLuck-val').textContent = next.robberLuck;
+    if (!silent) updatePreview();
+  };
+  box.querySelectorAll('input').forEach((i) => i.addEventListener('input', () => apply()));
+
+  // preset buttons
+  const pr = box.querySelector('#preset-row');
+  const addPreset = (key, label, mods) => {
+    const b = el('button', 'btn preset-btn' + (currentPresetName() === key ? ' active' : ''), label);
+    b.addEventListener('click', () => {
+      config.mods = mergeMods(mods);
+      buildModPanel();
+      updatePreview();
+    });
+    pr.append(b);
+  };
+  addPreset('classic', PRESET_LABELS.classic, DEFAULT_MODS);
+  for (const [key, mods] of Object.entries(PRESETS)) addPreset(key, PRESET_LABELS[key] || key, mods);
+
+  box.querySelector('#m-reshuffle').addEventListener('click', () => {
+    config.seed = 1 + Math.floor(Math.random() * 999999);
+    buildModPanel();
+    updatePreview();
+  });
+  box.querySelector('#m-seed').addEventListener('change', (e) => {
+    config.seed = Math.max(1, Number(e.target.value) || 1);
+    updatePreview();
+  });
+
+  // saved presets (localStorage)
+  const saved = readSavedPresets();
+  const list = box.querySelector('#saved-presets');
+  for (const name of Object.keys(saved)) {
+    const row = el('div', 'saved-item');
+    row.innerHTML = `<b>${name}</b><button class="btn">Load</button><button class="icon-btn" title="Delete">✕</button>`;
+    row.querySelectorAll('button')[0].addEventListener('click', () => {
+      config.mods = mergeMods(saved[name]);
+      buildModPanel();
+      updatePreview();
+    });
+    row.querySelectorAll('button')[1].addEventListener('click', () => {
+      delete saved[name];
+      writeSavedPresets(saved);
+      buildModPanel();
+    });
+    list.append(row);
+  }
+  box.querySelector('#preset-save').addEventListener('click', () => {
+    const name = box.querySelector('#preset-name').value.trim();
+    if (!name) return toast('Name your preset first');
+    const saved2 = readSavedPresets();
+    saved2[name] = config.mods;
+    writeSavedPresets(saved2);
+    buildModPanel();
+    toast('Preset "' + name + '" saved');
+  });
+}
+
+function currentPresetName() {
+  const m = config.mods;
+  for (const [key, p] of Object.entries(PRESETS)) {
+    const q = mergeMods(p);
+    if (sameMods(q, m)) return key;
+  }
+  if (sameMods(mergeMods(DEFAULT_MODS), m)) return 'classic';
+  return null;
+}
+function sameMods(a, b) {
+  const ka = JSON.stringify(a.startResources), kb = JSON.stringify(b.startResources);
+  return (
+    ka === kb && a.tradeRatio === b.tradeRatio && a.targetScore === b.targetScore &&
+    a.robberLuck === b.robberLuck && a.extraPeanuts === b.extraPeanuts
+  );
+}
+const LS_KEY = 'catow-preset-saves';
+function readSavedPresets() {
+  try {
+    return JSON.parse(localStorage.getItem(LS_KEY) || '{}');
+  } catch (e) {
+    return {};
+  }
+}
+function writeSavedPresets(o) {
+  try {
+    localStorage.setItem(LS_KEY, JSON.stringify(o));
+  } catch (e) {
+    /* private mode */
+  }
+}
+
+// live board preview (same seed + map the real game will use; mods don't change the board)
+function updatePreview() {
+  const g = new Game({ seed: config.seed, archetype: config.map, mods: config.mods });
+  g.start();
+  for (const p of g.state.players) {
+    p.settlements = [];
+    p.cities = [];
+    p.roads = [];
+  }
+  renderBoard($('#board-preview'), g.state, {});
+}
+
+// ---- start ----------------------------------------------------------------------
+function startGame(sameSeed) {
+  if (session) session.destroy();
+  if (unsub) unsub();
+  mode = null;
+  buildKind = null;
+  lastRollKey = '';
+  $('#game-mods').textContent = '';
+
+  const players = config.players.map((p, i) => ({
+    name: p.name || 'Player ' + (i + 1),
+    color: PLAYER_COLORS[i % PLAYER_COLORS.length],
+  }));
+  // v1: at least one human (you) and at least one bot
+  if (!players.length) return toast('Add yourself first');
+  if (!config.bots.length) return toast('Add at least one bot');
+
+  session = localSession({
+    players,
+    bots: config.bots.map((b) => ({
+      name: b.name || 'Bot',
+      personality: b.personality,
+      level: b.level,
+    })),
+    map: config.map,
+    mods: config.mods, // engine clamps via getMods — bad panel values can't crash
+    seed: sameSeed ? config.seed : 1 + Math.floor(Math.random() * 999999),
+  });
+  // The first {type:'state'} message (localSession re-emits on subscribe)
+  // drives everything — the UI never touches the Game directly, so a
+  // networked netSession is a drop-in.
+  unsub = session.on(onMessage);
+  show('game');
+}
+
+// ---- game screen ------------------------------------------------------------------
+function onMessage(msg) {
+  if (msg.type === 'state') {
+    const prevKey = lastRollKey;
+    state = msg.state;
+    if (!$('#game-mods').textContent) {
+      const m = state.mods;
+      $('#game-mods').textContent =
+        `map ${state.archetype} · ${m.tradeRatio}:1 trades · win at ${m.targetScore}` +
+        (m.robberLuck ? ` · robber luck ${Math.round(m.robberLuck * 100)}%` : '') +
+        (m.extraPeanuts ? ' · +peanuts' : '');
+    }
+    const key = state.turnCount + '-' + (state.lastRoll ? state.lastRoll.join('') : '');
+    lastRollKey = key;
+    renderGame();
+    if (key !== prevKey && state.lastRoll) spinDice($('#dice'), state.lastRoll);
+    else setDice($('#dice'), state.lastRoll);
+  } else if (msg.type === 'end') {
+    renderWin();
+  } else if (msg.type === 'error') {
+    toast(msg.error);
+  }
+}
+
+function renderGame() {
+  if (!state) return;
+  const s = state;
+  const me = s.players.find((p) => p.id === session.you);
+  const turn = meOf(s);
+  const mine = isMyTurn();
+
+  // turn banner
+  const banner = $('#turn-banner');
+  if (s.winner) {
+    banner.innerHTML = 'Game over';
+  } else if (mine) {
+    banner.innerHTML =
+      `<span class="turn-you"></span><b>YOUR TURN</b>` +
+      (s.robberPending ? ' — move the robber!' : '');
+  } else {
+    const thinking = session.botIds.has(turn.id) ? '<span class="thinking">thinking…</span>' : '';
+    banner.innerHTML = `<span class="turn-dot" style="background:${turn.color}"></span><b>${turn.name}</b>'s turn ${thinking}`;
+  }
+
+  // board highlights + clicks (only meaningful on your turn)
+  const view = {};
+  if (mine && s.rolled && !s.robberPending && !s.winner) {
+    const spots = legalSpots(s, me);
+    const vSet = new Set(), eSet = new Set();
+    if (mode === 'build' && buildKind === 'settlement') {
+      for (const v of spots.vertices) vSet.add(v);
+    } else if (mode === 'build' && buildKind === 'city') {
+      for (const v of me.settlements) if (afford(me.resources, BUILD_COSTS.city)) vSet.add(v);
+    } else if (mode === 'build' && buildKind === 'road') {
+      for (const e of spots.edges) eSet.add(e);
+    } else {
+      for (const v of spots.vertices) vSet.add(v);
+      for (const e of spots.edges) eSet.add(e);
+    }
+    view.legalVertices = vSet;
+    view.legalEdges = eSet;
+    view.haloColor = me.color;
+    view.onVertex = (v) => onVertexClick(v);
+    view.onEdge = (e) => onEdgeClick(e);
+  } else if (mine && s.robberPending && !s.winner) {
+    const hSet = new Set(s.hexes.map((h) => h.index));
+    view.legalHexes = hSet;
+    view.onHex = (hi) => {
+      session.send({ type: 'moveRobber', hex: hi });
+      mode = null;
+    };
+  }
+  renderBoard($('#board'), s, view);
+
+  // player panels
+  const pb = $('#players');
+  pb.innerHTML = '';
+  for (const p of [...s.players].sort((a, b) => playerScore(s, b) - playerScore(s, a))) {
+    const card = el('div', 'pcard' + (p.id === session.you ? ' me' : '') + (p.id === s.turn.id ? ' active' : ''));
+    card.innerHTML =
+      `<div class="pcard-head"><span class="turn-dot" style="background:${p.color}"></span>` +
+      `<b>${p.name}</b>${p.id === session.you ? '<span class="you-badge">you</span>' : ''}` +
+      `<span class="pcard-score" title="Score">${playerScore(s, p)}</span></div>` +
+      `<div class="pcard-sub">${p.settlements.length}🏠 ${p.cities.length}🏛 ${p.roads.length}🛤</div>`;
+    const res = el('div', 'reserves');
+    renderReserves(res, p);
+    card.append(res);
+    pb.append(card);
+  }
+
+  renderActions();
+}
+
+function onVertexClick(v) {
+  if (!isMyTurn()) return;
+  const s = state, me = s.players.find((p) => p.id === session.you);
+  if (mode === 'build' && buildKind === 'settlement') {
+    if (!vertexFreeForSettlement(s, v)) return;
+    session.send({ type: 'build', kind: 'settlement', cell: v });
+  } else if (mode === 'build' && buildKind === 'city') {
+    if (!me.settlements.includes(v)) return;
+    session.send({ type: 'build', kind: 'city', cell: v });
+  } else {
+    // no kind selected: default to a settlement if affordable
+    if (!afford(me.resources, BUILD_COSTS.settlement) || !vertexFreeForSettlement(s, v)) return;
+    session.send({ type: 'build', kind: 'settlement', cell: v });
+  }
+  mode = null;
+  buildKind = null;
+}
+function onEdgeClick(e) {
+  if (!isMyTurn()) return;
+  const s = state, me = s.players.find((p) => p.id === session.you);
+  if (mode !== 'build' || buildKind !== 'road') {
+    if (!afford(me.resources, BUILD_COSTS.road)) return;
+    if (me.roads.includes(e)) return;
+    const ed = s.edges[e];
+    const owned = me.settlements.includes(ed.a) || me.cities.includes(ed.a) ||
+      me.settlements.includes(ed.b) || me.cities.includes(ed.b);
+    if (!owned) return;
+  }
+  session.send({ type: 'build', kind: 'road', cell: e });
+  mode = null;
+  buildKind = null;
+}
+
+function costHTML(cost) {
+  return Object.entries(cost)
+    .map(([k, n]) => `<span class="cost" title="${k}">${resourceIcon(k, 14)}${n}</span>`)
+    .join(' ');
+}
+
+function renderActions() {
+  const s = state;
+  const me = s.players.find((p) => p.id === session.you);
+  const bar = $('#ab-main');
+  const mine = isMyTurn();
+  const canRoll = mine && !s.rolled && !s.winner;
+  const canAct = mine && s.rolled && !s.robberPending && !s.winner;
+  const canRobber = mine && s.robberPending && !s.winner;
+  const canPass = mine && s.rolled && !s.winner;
+
+  bar.innerHTML = '';
+  const mk = (label, enabled, fn, extra = '') => {
+    const b = el('button', 'btn ab-btn' + extra, label);
+    b.disabled = !enabled;
+    if (enabled) b.addEventListener('click', fn);
+    bar.append(b);
+    return b;
+  };
+
+  mk('🎲 Roll', canRoll, () => session.send({ type: 'roll' }));
+
+  if (canRobber) {
+    const on = mode === 'robber';
+    mk('🗿 Move robber ' + (on ? '(click a hex)' : ''), true, () => {
+      mode = mode === 'robber' ? null : 'robber';
+      buildKind = null;
+      renderGame();
+    }, on ? ' active-mode' : '');
+  }
+
+  if (canAct) {
+    for (const kind of ['settlement', 'road', 'city', 'knight']) {
+      const ok = afford(me.resources, BUILD_COSTS[kind]);
+      const active = mode === 'build' && buildKind === kind;
+      const b = mk(
+        kind[0].toUpperCase() + kind.slice(1) + ' ' + costHTML(BUILD_COSTS[kind]),
+        ok,
+        () => {
+          if (kind === 'knight') {
+            session.send({ type: 'build', kind: 'knight' });
+            mode = null;
+            buildKind = null;
+            return;
+          }
+          mode = active ? null : 'build';
+          buildKind = active ? null : kind;
+          renderGame();
+        },
+        (active ? ' active-mode' : '') + (ok ? '' : ' ab-cost')
+      );
+      if (!ok) b.classList.add('ab-dim');
+    }
+    mk('🔁 Buy', true, () => toggleSub('buy'));
+    mk('🤝 Trade', true, () => toggleSub('trade'));
+    mk('⏭ Pass', canPass, () => session.send({ type: 'pass' }));
+  } else if (canRobber) {
+    mk('⏭ Pass', canPass, () => session.send({ type: 'pass' }));
+  }
+
+  if (!mine && !s.winner) {
+    const b = el('div', 'ab-wait', s.robberPending ? 'The robber waits for ' + meOf(s).name : 'Waiting for ' + meOf(s).name + '…');
+    bar.append(b);
+  }
+  if (s.winner) bar.append(el('div', 'ab-wait', 'Game over — see the results.'));
+
+  renderBuyPanel();
+  renderTradePanel();
+  $('#ab-buy').hidden = true;
+  $('#ab-trade').hidden = true;
+}
+
+function toggleSub(which) {
+  $('#ab-buy').hidden = which !== 'buy';
+  $('#ab-trade').hidden = which !== 'trade';
+  if (which === 'buy') {
+    renderBuyPanel();
+    // sensible defaults
+    const s = state, me = s.players.find((p) => p.id === session.you);
+    const offerSel = $('#buy-offer');
+    for (const r of RESOURCE_META) {
+      if ((me.resources[r.key] || 0) >= s.mods.tradeRatio) {
+        offerSel.value = r.key;
+        offerSel.dispatchEvent(new Event('change'));
+        break;
+      }
+    }
+  }
+}
+
+// ---- buy panel (bank trades) --------------------------------------------------------
+function renderBuyPanel() {
+  const s = state;
+  const me = s.players.find((p) => p.id === session.you);
+  const panel = $('#ab-buy');
+  const resOpts = RESOURCE_META.map((r) => `<option value="${r.key}">${r.label}</option>`).join('');
+  panel.innerHTML = `
+    <div class="sub-row">
+      <label>Sell <select id="buy-offer">${resOpts}</select></label>
+      <span class="mod-note">for</span>
+      <label>1 × <select id="buy-demand">${resOpts}</select></label>
+    </div>
+    <div class="sub-row" id="buy-ratios"></div>
+    <button id="buy-go" class="btn">Buy</button>`;
+  const offerSel = panel.querySelector('#buy-offer');
+  const demandSel = panel.querySelector('#buy-demand');
+  const refresh = () => {
+    const A = offerSel.value, B = demandSel.value;
+    const row = panel.querySelector('#buy-ratios');
+    row.innerHTML = '<span class="mod-note">ratio</span>';
+    if (A === B) {
+      row.innerHTML += ' — pick two different resources';
+      panel.querySelector('#buy-go').disabled = true;
+      return;
+    }
+    const ratios = [s.mods.tradeRatio];
+    if (controlsPort(s, me, (pt) => pt.kind === 'ratio' && pt.resource === A)) ratios.push(2);
+    if (controlsPort(s, me, (pt) => pt.kind === 'any')) ratios.push(3);
+    const uniq = [...new Set(ratios)].sort((a, b) => a - b);
+    let chosen = null;
+    for (const r of uniq) {
+      const ok = (me.resources[A] || 0) >= r;
+      const b = el('button', 'btn ratio-btn' + (chosen == null && ok ? ' chosen' : ''), r + ':1');
+      b.disabled = !ok;
+      if (ok && chosen == null) chosen = r;
+      b.addEventListener('click', () => {
+        chosen = r;
+        row.querySelectorAll('.ratio-btn').forEach((x) => x.classList.remove('chosen'));
+        b.classList.add('chosen');
+      });
+      row.append(b);
+    }
+    panel.querySelector('#buy-go').disabled = chosen == null;
+    panel.querySelector('#buy-go').dataset.ratio = chosen;
+  };
+  offerSel.addEventListener('change', refresh);
+  demandSel.addEventListener('change', refresh);
+  demandSel.value = (RESOURCE_META.find((r) => r.key !== offerSel.value) || {}).key;
+  refresh();
+  panel.querySelector('#buy-go').addEventListener('click', (e) => {
+    const r = Number(e.currentTarget.dataset.ratio);
+    if (!r) return;
+    const A = offerSel.value, B = demandSel.value;
+    session.send({ type: 'buy', offer: { [A]: r }, demand: { [B]: 1 } });
+    $('#ab-buy').hidden = true;
+  });
+}
+
+// ---- trade panel (player-to-player, free-form 1:1 swaps) -----------------------------
+function renderTradePanel() {
+  const s = state;
+  const me = s.players.find((p) => p.id === session.you);
+  const panel = $('#ab-trade');
+  const others = s.players.filter((p) => p.id !== me.id);
+  const resOpts = RESOURCE_META.map((r) => `<option value="${r.key}">${r.label}</option>`).join('');
+  panel.innerHTML = `
+    <div class="sub-row">
+      <label>With <select id="trade-with">${others.map((p) => `<option value="${p.id}">${p.name}</option>`).join('')}</select></label>
+    </div>
+    <div class="sub-row">
+      <label>Give <select id="trade-give">${resOpts}</select> × <input id="trade-give-n" type="number" min="1" max="9" value="1"></label>
+      <label>Get <select id="trade-get">${resOpts}</select> × <input id="trade-get-n" type="number" min="1" max="9" value="1"></label>
+    </div>
+    <button id="trade-go" class="btn">Trade</button>`;
+  panel.querySelector('#trade-go').addEventListener('click', (e) => {
+    const withId = panel.querySelector('#trade-with').value;
+    const give = panel.querySelector('#trade-give').value;
+    const get = panel.querySelector('#trade-get').value;
+    const gn = Math.min(9, Math.max(1, Number(panel.querySelector('#trade-give-n').value) || 1));
+    const gn2 = Math.min(9, Math.max(1, Number(panel.querySelector('#trade-get-n').value) || 1));
+    session.send({ type: 'trade', with: withId, offer: { [give]: gn }, demand: { [get]: gn2 } });
+    $('#ab-trade').hidden = true;
+  });
+}
+
+// ---- win screen --------------------------------------------------------------------
+function renderWin() {
+  const s = state;
+  const winner = s.players.find((p) => p.id === s.winner);
+  const box = $('#win-scores');
+  box.innerHTML = '';
+  for (const p of [...s.players].sort((a, b) => playerScore(s, b) - playerScore(s, a))) {
+    const row = el('div', 'win-row' + (p.id === s.winner ? ' winner' : ''));
+    row.innerHTML =
+      `<span class="turn-dot" style="background:${p.color}"></span>` +
+      `<b>${p.name}</b>` +
+      `<span class="win-detail">${p.settlements.length} settle · ${p.cities.length} cities · ${p.roads.length} roads · ${p.army} knights</span>` +
+      `<span class="win-score">${playerScore(s, p)}</span>`;
+    box.append(row);
+  }
+  $('#win-name').textContent = winner ? winner.name : '—';
+  show('win');
+}
+
+// ---- boot -----------------------------------------------------------------------------
+function boot() {
+  buildSetup();
+  buildMapCards();
+  buildModPanel();
+  updatePreview();
+
+  $('#add-human').addEventListener('click', () => {
+    if (config.players.length + config.bots.length >= MAX_PLAYERS) return;
+    config.players.push({ name: 'Player ' + (config.players.length + 1) });
+    buildSetup();
+  });
+  $('#add-bot').addEventListener('click', () => {
+    if (config.players.length + config.bots.length >= MAX_PLAYERS) return;
+    const i = config.bots.length;
+    const pers = listPersonalities();
+    config.bots.push({
+      name: 'Bot ' + (i + 1),
+      personality: pers[i % pers.length],
+      level: LEVELS[(i + 1) % LEVELS.length],
+    });
+    buildSetup();
+  });
+  $('#start').addEventListener('click', () => startGame(false));
+
+  // win screen
+  $('#play-again').addEventListener('click', () => startGame(true));
+  $('#to-setup').addEventListener('click', () => {
+    if (session) session.destroy();
+    if (unsub) unsub();
+    session = null;
+    state = null;
+    show('setup');
+    buildSetup();
+    buildMapPanelRefresh();
+  });
+
+  // gate: only reveal the game after a code
+  // (?play=1 is a dev shortcut — jump straight into a fresh game after the gate)
+  initGate($('#gate')).promise.then(() => {
+    show('setup');
+    try {
+      if (new URLSearchParams(location.search).get('play')) startGame(false);
+    } catch (e) {
+      console.error('[catow] auto-start failed', e);
+    }
+  });
+}
+
+function buildMapPanelRefresh() {
+  buildMapCards();
+  buildModPanel();
+  updatePreview();
+}
+
+boot();

@@ -15,7 +15,7 @@ No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
 ## Build stages (in order)
 1. [x] **Engine + Maps + Mods** — `web/game/engine.js`, `maps.js`, `mods.js` + `engine.test.js`
 2. [x] **Bots** — `web/game/bots.js` + `bots.test.js` (server-side, 3 personalities × 3 levels, deterministic on the game's rng)
-3. [ ] **UI + visuals + gate** — `web/index.html`, `ui.js`, `render.js`, `gate.js`, `styles.css`
+3. [x] **UI + visuals + gate** — `web/index.html`, `ui.js`, `render.js`, `gate.js`, `styles.css`, `session.js` (stage-3 `localSession` game-driver; stage 4's `netSession` is a drop-in with the same `you`/`botIds`/`send`/`on`/`destroy` interface)
 4. [ ] **Real-time backend + deploy artifacts** — `server/` (Node+ws), `web/game/net.js`, `deploy/*`
 5. [ ] **VPS wiring (main thread, not a subagent)** — Caddy path, systemd, checkout, verify
 
@@ -58,7 +58,5 @@ No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
 
 ## Status
 - [x] scaffold: repo dir, `.gitignore`, `README.md` (If it breaks), `STATE.md`
-- **Next:** stage 3 — UI + visuals + gate (`web/index.html`, `ui.js`, `render.js`, `gate.js`, `styles.css`)
-  - Stage 3 and stage 4 can run in parallel once VRAM allows: both only need the engine (stage 1)
-    and the WS protocol (pinned above), and stage 2's bot API is now fixed
-    (`chooseBotAction(bot, game)` / `runBotTurn(bot, game)` in `web/game/bots.js`).
+- [x] stage 3: UI + visuals + gate — `web/index.html`, `web/game/ui.js`, `web/game/render.js`, `web/game/gate.js`, `web/game/session.js`, `web/styles.css`. Local-only play vs bots; share-code gate (`?c=<CODE>`, any 8+ chars accepted locally; a `window.CATOW_GATE.validate` hook is the stage-4 server-validation seam). Verified: `node --check` all green, both test suites pass, headless-Chrome screenshots in `docs/` with a clean console.
+- **Next:** stage 4 — real-time backend + deploy artifacts (`server/` Node+ws, `web/game/net.js`, `deploy/*`). Stage 3's `localSession` is the reference: `netSession` implements the same `you`/`botIds`/`send(action)`/`on(cb)`/`destroy()` interface and emits the same `{type:'state'|'end'|'error'}` messages, so `ui.js` is a drop-in.

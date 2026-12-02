@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Crop of Catow</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%A5%9C%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- share-code gate (lock screen) -->
+  <div id="gate" class="screen"></div>
+
+  <main id="app">
+    <header class="topbar">
+      <div class="logo"><span class="logo-nut">🥜</span> Crop of <b>Catow</b></div>
+      <span class="tagline">peanuts instead of wheat</span>
+    </header>
+
+    <!-- ============ setup ============ -->
+    <section id="setup" class="screen" hidden>
+      <div class="setup-grid">
+        <div class="card">
+          <h2>Players</h2>
+          <div id="players-box"></div>
+          <button id="add-human" class="btn">+ Add player</button>
+        </div>
+        <div class="card">
+          <h2>Bots</h2>
+          <div class="mod-note" id="bot-note">Personality (the select's description) and level shape each bot's play.</div>
+          <div id="bots-box"></div>
+          <button id="add-bot" class="btn">+ Add bot</button>
+        </div>
+        <div class="card">
+          <h2>Map</h2>
+          <div id="map-cards"></div>
+          <h2>Mods</h2>
+          <div id="mod-panel"></div>
+        </div>
+        <div class="card preview-card">
+          <h2>Board preview</h2>
+          <div id="board-preview" class="board-preview"></div>
+          <p class="mod-note">Same seed + map as the game you're about to play. Re-roll freely — it only reshuffles the board.</p>
+          <button id="start" class="btn btn-primary start-btn">Start game</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ game ============ -->
+    <section id="game" class="screen" hidden>
+      <div class="game-grid">
+        <div class="board-wrap card">
+          <div id="turn-banner" class="turn-banner"></div>
+          <div id="board" class="board"></div>
+          <div id="dice" class="dice"></div>
+          <div id="game-mods" class="mod-note"></div>
+        </div>
+        <aside class="side">
+          <div class="card" id="players"></div>
+          <div class="card">
+            <div id="actions">
+              <div id="ab-main" class="ab-main"></div>
+              <div id="ab-buy" class="ab-sub" hidden></div>
+              <div id="ab-trade" class="ab-sub" hidden></div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ============ win ============ -->
+    <section id="win" class="screen" hidden>
+      <div class="card win-card">
+        <div class="win-trophy">🏆</div>
+        <h1><span id="win-name">—</span> wins!</h1>
+        <p class="mod-note">Crop of Catow is decided at the target score — first to 10 (unless the mods say otherwise).</p>
+        <div id="win-scores"></div>
+        <div class="win-actions">
+          <button id="play-again" class="btn btn-primary">Play again (same board)</button>
+          <button id="to-setup" class="btn">Change setup</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast"></div>
+  <script type="module" src="game/ui.js"></script>
+</body>
+</html>
