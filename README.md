@@ -46,8 +46,12 @@ a lock screen.
 ## If it breaks
 
 **What runs:** a systemd pull timer (`crop-of-catow-pull.timer`, every 1 min) runs
-`crop-of-catow-pull.service` as user `bobweaver`: `git -C /opt/crop-of-catow pull --ff-only`.
-A `catow-ws.service` runs the Node websocket server on `127.0.0.1:3101`. Caddy serves
+`crop-of-catow-pull.service` as user `bobweaver`, which runs `deploy/pull.sh`:
+`git -C /opt/crop-of-catow pull -q --ff-only`, and — **only when the pull changed `server/`** —
+`npm install --prefix /opt/crop-of-catow/server` + `systemctl restart catow-ws` (via a NOPASSWD
+sudoers rule in `/etc/sudoers.d/catow-pull`). `web/` changes need no restart: Caddy serves that
+directory straight from disk. A `catow-ws.service` runs the Node websocket server on
+`127.0.0.1:3101` (loopback only — Caddy is the public entry). Caddy serves
 `/opt/crop-of-catow/web` at `cropofnow.com/catow` and proxies `cropofnow.com/catow/ws` to the server.
 
 **Where to look first (`ssh bobweaver-vps`)**
@@ -62,11 +66,14 @@ Run git in `/opt/crop-of-catow` **as `bobweaver`** (root → "dubious ownership"
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Push didn't show up | Pull refused (`--ff-only` + local edits/divergence) | `sudo -u bobweaver git -C /opt/crop-of-catow status`; `git reset --hard origin/main` as bobweaver |
-| Game loads but no multiplayer / "can't connect" | `catow-ws.service` down or Caddy `/catow/ws` proxy missing | `systemctl restart catow-ws`; confirm Caddy `handle /catow/ws` → `reverse_proxy 127.0.0.1:3101` |
+| Game loads but no multiplayer / "can't connect" | `catow-ws.service` down or Caddy `/catow/ws` proxy missing | `systemctl restart catow-ws.service`; confirm Caddy `handle /catow/ws` → `reverse_proxy 127.0.0.1:3101` |
+| Push changed `server/` but the server didn't pick it up | `pull.sh` only restarts `catow-ws` when the pull touched `server/` — or the restart was blocked (missing sudoers rule, `sudo -n` failed) | `journalctl -u crop-of-catow-pull.service -n 40`; check `/etc/sudoers.d/catow-pull` (NOPASSWD restart for bobweaver); hand-run `sudo systemctl restart catow-ws.service` |
+| `catow-ws` crashes at boot / won't stay up | Wrong node path in `ExecStart` (verify with `which node`, needs Node ≥ 18) or `ws` not installed | `journalctl -u catow-ws.service -n 40`; fix the path in `/etc/systemd/system/catow-ws.service`; `sudo -u bobweaver npm install --prefix /opt/crop-of-catow/server` |
 | Port 3101 already in use | Another service grabbed it | Pick a new port, update `server` + Caddy snippet together |
+| Rooms gone, games reset after a VPS reboot | By design — rooms are in memory (v1, no persistence) | The host starts a fresh game and shares the new link |
 | Whole site down / cert error | Caddy or Let's Encrypt issue | `systemctl restart caddy`; check DNS still points at the VPS |
 | Lock screen won't open a code | Code typo, or room code not issued by the server | Re-open the exact code link you were sent |
 
 **Re-deploy by hand:** `sudo systemctl start crop-of-catow-pull.service` (or just push to `main`).
-**Restart ws:** `sudo systemctl restart catow-ws`. **Don'ts:** this repo is the only source — never
+**Restart ws:** `sudo systemctl restart catow-ws.service`. **Don'ts:** this repo is the only source — never
 edit files on the server; Caddy is the single public entry (check `PORTS.md` before any change).

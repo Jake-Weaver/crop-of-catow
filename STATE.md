@@ -16,7 +16,7 @@ No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
 1. [x] **Engine + Maps + Mods** — `web/game/engine.js`, `maps.js`, `mods.js` + `engine.test.js`
 2. [x] **Bots** — `web/game/bots.js` + `bots.test.js` (server-side, 3 personalities × 3 levels, deterministic on the game's rng)
 3. [x] **UI + visuals + gate** — `web/index.html`, `ui.js`, `render.js`, `gate.js`, `styles.css`, `session.js` (stage-3 `localSession` game-driver; stage 4's `netSession` is a drop-in with the same `you`/`botIds`/`send`/`on`/`destroy` interface)
-4. [ ] **Real-time backend + deploy artifacts** — `server/` (Node+ws), `web/game/net.js`, `deploy/*`
+4. [x] **Real-time backend + deploy artifacts** — `server/` (Node+ws: `room.js` authoritative Room, `index.js` transport + `/health`), `web/game/net.js` (+`net.test.js`), `ui.js` online mode (create/share link/relock/fallback), `deploy/` (catow-ws.service, pull service+timer+pull.sh, Caddyfile snippet, DEPLOY.md). Tests: `server/room.test.js` (headless to completion), `server/index.test.js` (two real ws clients), `web/game/net.test.js` (mocked WebSocket)
 5. [ ] **VPS wiring (main thread, not a subagent)** — Caddy path, systemd, checkout, verify
 
 ## Shared model (engine, bots, and server MUST agree on this)
@@ -37,14 +37,15 @@ No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
   Friends open `cropofnow.com/catow?c=<CODE>` and join with that code.
 - **Client → server:**
   - `{ type:"create", seed?, map, mods, host:{name,color}, bots:[{name,personality,level}] }` → host starts; reply `{ type:"room", code, state, you }` (`you` = host player id).
-  - `{ type:"join", code }` → join (if room exists, not full, not over); reply `{ type:"room", code, state, you }`; else `{ type:"error", error:"no-such-room" }`.
+  - `{ type:"join", code, name }` → join (if room exists, not full, not over); reply `{ type:"room", code, state, you }`; else `{ type:"error", error }` with `no-such-room` / `room-full` / `room-over`.
+    (Refined in stage 4: `name` is required — re-joining a room re-attaches the same seat when a human of that name exists, so a reconnect by name keeps the seat.)
   - `{ type:"action", action }` → one engine `action` for your turn; server validates + applies + broadcasts.
 - **Server → client:** `{ type:"room", code, state, you }` · `{ type:"state", state }` (full state after every applied action) · `{ type:"error", error }` · `{ type:"end" }` (when `state.winner` set).
 - **Authoritative turn loop (server owns the `Game`):** after each `state`, whose turn is it?
   - **human** → wait for their `{type:"action"}`. **bot** → server calls `chooseBotAction(bot, game)` from `web/game/bots.js`, applies it, ~1.2s delay.
   - On a 7 / `robberPending`, the current human must `moveRobber` before building (engine enforces).
 - **State:** always the engine's plain-JSON `state` (round-trips losslessly); clients render it verbatim.
-- **Reconnect:** `{type:"join", code}` returns the current `state`; no message log needed (full-state broadcast).
+- **Reconnect:** `{type:"join", code, name}` re-attaches the seat by name and returns the current `state`; no message log needed (full-state broadcast). A detached human stalls the room (their turn waits) — they can re-join any time while the room lives.
 
 ## Rules / constraints
 - **Frontend:** vanilla JS, **no build step**. Files served statically from `web/`.
@@ -59,4 +60,5 @@ No "Catan" name/art. No *Peanuts*-comic IP (per the cropofnow brand rule).
 ## Status
 - [x] scaffold: repo dir, `.gitignore`, `README.md` (If it breaks), `STATE.md`
 - [x] stage 3: UI + visuals + gate — `web/index.html`, `web/game/ui.js`, `web/game/render.js`, `web/game/gate.js`, `web/game/session.js`, `web/styles.css`. Local-only play vs bots; share-code gate (`?c=<CODE>`, any 8+ chars accepted locally; a `window.CATOW_GATE.validate` hook is the stage-4 server-validation seam). Verified: `node --check` all green, both test suites pass, headless-Chrome screenshots in `docs/` with a clean console.
-- **Next:** stage 4 — real-time backend + deploy artifacts (`server/` Node+ws, `web/game/net.js`, `deploy/*`). Stage 3's `localSession` is the reference: `netSession` implements the same `you`/`botIds`/`send(action)`/`on(cb)`/`destroy()` interface and emits the same `{type:'state'|'end'|'error'}` messages, so `ui.js` is a drop-in.
+- [x] stage 4: real-time backend + deploy artifacts. `server/` (`room.js` = one authoritative `Game` per room — seat order, bot turns on ~1.2s timers via `chooseBotAction`, full-state broadcasts, `{end}` on winner, late-joiner opening deal, reconnect-by-name; `index.js` = ws transport + `GET /health`, in-memory rooms, loopback `127.0.0.1:3101`); `web/game/net.js` = `netSession` implementing the exact `localSession` interface (reconnect with backoff when a code is set); `ui.js` online mode (`?local=1`/`?play=1` stay local; otherwise netSession — host creates + gets a share-link box with `history.replaceState` to `?c=<CODE>`; join errors `no-such-room`/`room-full`/`room-over` re-lock the gate with the reason via `initGate(mount,{forceLock,reason})`; ~5s connect timeout falls back to local + toast); `gate.js` accepts `opts {forceLock, reason}`; `deploy/` artifacts written (not applied — stage 5). Verified: `node --check` all green; `server/room.test.js` + `server/index.test.js` (needs `npm install` for `ws`) + `web/game/net.test.js` all pass.
+- **Next:** stage 5 — VPS wiring (main thread, not a subagent) — apply `deploy/DEPLOY.md` on `bobweaver-vps`: confirm node path (≥18), clone + `npm install` in `/opt/crop-of-catow`, install `catow-ws.service` + pull timer + sudoers rule, add the two Caddy `handle` blocks to the `cropofnow.com { }` site, `caddy validate` + reload, verify (`curl -I https://cropofnow.com/catow/`, `/health`, a wscat round-trip, headless-browser `?c=<CODE>`).

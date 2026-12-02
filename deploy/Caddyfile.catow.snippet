@@ -1,0 +1,27 @@
+# Crop of Catow — Caddy blocks (stage 4).
+#
+# Add BOTH blocks inside the existing `cropofnow.com { }` site in
+# /etc/caddy/Caddyfile, BEFORE the site's catch-all handle / file_server
+# (Caddy `handle` is first-match-in-order). Then:
+#
+#   caddy validate --config /etc/caddy/Caddyfile
+#   systemctl reload caddy
+#   curl -I https://cropofnow.com/catow/          # -> 200 (the game UI)
+#   curl -s http://127.0.0.1:3101/health         # -> "ok" (the ws server)
+#
+# /catow/ws  -> the node server (127.0.0.1:3101, loopback-only; Caddy is
+#               the only public entry, no public port is opened)
+# /catow/*   -> static files from /opt/crop-of-catow/web (the game itself)
+
+# /catow (no trailing slash) -> the app lives at /catow/
+redir /catow /catow/ 302
+
+handle /catow/ws {
+	reverse_proxy 127.0.0.1:3101
+}
+
+handle_path /catow/* {
+	root * /opt/crop-of-catow/web
+	try_files {path} /index.html
+	file_server
+}

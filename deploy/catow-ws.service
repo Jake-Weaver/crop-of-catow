@@ -1,0 +1,29 @@
+# Crop of Catow — authoritative game server (stage 4)
+#
+# Installs to /etc/systemd/system/catow-ws.service, then:
+#   systemctl daemon-reload && systemctl enable --now catow-ws
+#
+# Binds 127.0.0.1:3101 ONLY (HOST env). Caddy on the netcup box is the
+# public entry: /catow/ws on cropofnow.com reverse-proxies to it (see
+# Caddyfile.catow.snippet). Never expose 3101 to the internet.
+
+[Unit]
+Description=Crop of Catow - authoritative game server (ws, loopback only)
+After=network.target
+Wants=network.target
+
+[Service]
+User=bobweaver
+WorkingDirectory=/opt/crop-of-catow/server
+# Verify the node path on the box with `which node` (needs Node >= 18):
+#   /usr/bin/node  or  /usr/local/bin/node  or an nvm/fnm install path.
+# Fix ExecStart to match, then run one test before enabling:
+#   sudo -u bobweaver <node> /opt/crop-of-catow/server/index.js
+# (Ctrl-C; it should bind and serve GET /health -> "ok" on 127.0.0.1:3101.)
+ExecStart=/usr/bin/node /opt/crop-of-catow/server/index.js
+Environment=PORT=3101 HOST=127.0.0.1
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

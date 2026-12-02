@@ -1,0 +1,14 @@
+{
+  "name": "crop-of-catow-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node room.test.js && node index.test.js",
+    "test:room": "node room.test.js",
+    "test:transport": "node index.test.js"
+  },
+  "dependencies": {
+    "ws": "^8"
+  }
+}

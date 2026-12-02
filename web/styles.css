@@ -104,6 +104,18 @@ html, body {
 
 .mod-note { color: var(--ink-soft); font-size: 12px; }
 
+/* ---- share link (online host) -------------------------------------------------- */
+.share-box .share-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.5;
+  background: var(--cream);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  word-break: break-all;
+  margin: 10px 0;
+}
+
 /* ---- setup --------------------------------------------------------------------- */
 .setup-grid {
   display: grid; grid-template-columns: 1fr 1fr; gap: 14px;

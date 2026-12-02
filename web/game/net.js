@@ -1,0 +1,174 @@
+// Crop of Catow — networked session (stage 4).
+//
+// A `netSession(config)` is a drop-in for `localSession` (session.js): the
+// same `you` / `botIds` / `send(action)` / `on(cb)` / `destroy()` interface,
+// and the same `{type:'state' | 'end' | 'error'}` messages, so `ui.js` treats
+// them identically. The difference: the server (server/index.js) owns the
+// Game + bots; this client just sends its own actions and renders the
+// authoritative state it receives.
+//
+// Wire: `ws(s)://<host>/catow/ws` — same-origin (Caddy proxies the path),
+// so no CORS. With `config.code` it sends `{type:'join', code, name}`;
+// without it, `{type:'create', ...}` (host). On `{type:'room'}` it sets
+// `you`/`code`/`botIds` and emits the initial state.
+//
+// Reconnect: on close it re-joins by name a few times with backoff — the
+// server's room reply carries the full state, so no message log is needed.
+
+export function netSession(config = {}) {
+  const name = String(config.name || 'Player').trim().slice(0, 18);
+  const isSecure = typeof location !== 'undefined' && location.protocol === 'https:';
+  const host = typeof location !== 'undefined' && location.host ? location.host : '127.0.0.1:3101';
+  const wsUrl = (isSecure ? 'wss://' : 'ws://') + host + '/catow/ws';
+
+  const listeners = new Set();
+  const emit = (msg) => {
+    for (const cb of [...listeners]) {
+      try {
+        cb(msg);
+      } catch (e) {
+        console.error('[catow] listener error', e);
+      }
+    }
+  };
+
+  let ws = null;
+  let destroyed = false;
+  let reconnectTimer = null;
+  let reconnectsLeft = 5;
+  let you = null;
+  let code = config.code || null;
+  let lastState = null;
+  let over = false;
+  const botIds = new Set();
+
+  function openSocket() {
+    if (destroyed) return;
+    ws = new WebSocket(wsUrl);
+    ws.onopen = () => {
+      if (destroyed) return;
+      // A join (code present) or a create (host). The host supplies
+      // bots/map/mods/seed; a friend supplies code + name only.
+      const msg = code
+        ? { type: 'join', code, name }
+        : {
+            type: 'create',
+            seed: config.seed,
+            map: config.map || 'standard',
+            mods: config.mods,
+            host: { name, color: config.color || '#e0392b' },
+            bots: (config.bots || []).map((b) => ({
+              name: b.name || 'Bot',
+              personality: b.personality || 'balanced',
+              level: b.level || 'medium',
+            })),
+          };
+      ws.send(JSON.stringify(msg));
+    };
+    ws.onmessage = (e) => {
+      let msg;
+      try {
+        msg = JSON.parse(typeof e.data === 'string' ? e.data : '');
+      } catch {
+        return;
+      }
+      handle(msg);
+    };
+    ws.onclose = () => {
+      ws = null;
+      if (destroyed) return;
+      // Reconnect: a code means a room exists on the server — re-join by
+      // name a few times with backoff (1s, 2s, 4s, 8s, 8s).
+      if (!code || reconnectsLeft-- <= 0) return;
+      const delay = Math.min(8000, 1000 * Math.pow(2, 5 - reconnectsLeft));
+      reconnectTimer = setTimeout(openSocket, delay);
+    };
+    ws.onerror = () => {}; // onclose follows; nothing to add
+  }
+
+  function handle(msg) {
+    if (msg.type === 'room') {
+      code = msg.code || code;
+      you = msg.you || null;
+      over = false;
+      reconnectsLeft = 5;
+      botIds.clear();
+      const s = msg.state || {};
+      for (const p of s.players || []) if (p.id.startsWith('b')) botIds.add(p.id);
+      lastState = s;
+      emit({ type: 'state', state: s });
+      if (s.winner) emit({ type: 'end' });
+    } else if (msg.type === 'state') {
+      lastState = msg.state;
+      emit({ type: 'state', state: msg.state });
+      if (msg.state && msg.state.winner) over = true;
+    } else if (msg.type === 'end') {
+      over = true;
+      emit({ type: 'end' });
+    } else if (msg.type === 'error') {
+      emit({ type: 'error', error: msg.error });
+    }
+  }
+
+  function send(action) {
+    if (destroyed || over) return;
+    // Same contract as localSession: only your own actions. (The server
+    // re-validates; this keeps the UI quiet when it's not your turn.)
+    try {
+      if (lastState && lastState.players && lastState.players[lastState.turn]) {
+        if (lastState.players[lastState.turn].id !== you) return;
+      }
+    } catch {
+      /* state shape surprise — let the server decide */
+    }
+    if (!ws || ws.readyState !== 1) return;
+    ws.send(JSON.stringify({ type: 'action', action }));
+  }
+
+  function on(cb) {
+    listeners.add(cb);
+    // A late subscriber gets the current state immediately (same as a WS
+    // reconnect: the room reply / last broadcast carries the full state).
+    if (lastState) {
+      emit({ type: 'state', state: lastState });
+      if (lastState.winner) emit({ type: 'end' });
+    }
+    return () => listeners.delete(cb);
+  }
+
+  function destroy() {
+    destroyed = true;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (ws) {
+      try {
+        ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+      ws = null;
+    }
+    listeners.clear();
+  }
+
+  const session = {
+    get you() {
+      return you;
+    },
+    get code() {
+      return code;
+    },
+    get destroyed() {
+      return destroyed;
+    },
+    // true when this client created the room (vs joined with a code).
+    host: !config.code,
+    botIds,
+    send,
+    on,
+    destroy,
+  };
+
+  openSocket();
+  return session;
+}

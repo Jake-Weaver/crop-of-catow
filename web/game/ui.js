@@ -10,6 +10,7 @@ import { ARCHETYPES } from './maps.js';
 import { getMods, mergeMods, DEFAULT_MODS, PRESETS } from './mods.js';
 import { listPersonalities, PERSONALITIES, LEVELS } from './bots.js';
 import { localSession } from './session.js';
+import { netSession } from './net.js';
 import {
   renderBoard, renderReserves, spinDice, setDice, playerScore,
   RESOURCE_META, resourceIcon,
@@ -47,6 +48,30 @@ let mode = null;           // null | 'build' | 'robber'
 let buildKind = null;      // 'settlement' | 'city' | 'road'
 let lastRollKey = '';
 let unsub = null;
+let netFallback = false;   // true when online play fell back to a local game
+let fallbackTimer = null;  // the ~5s "server didn't answer" watchdog
+let shareBuilt = false;    // the "share this link" box is in the DOM
+// The code the gate last unlocked with (from ?c=, storage, or the paste
+// form). Online Start/Play-again joins with it; cleared after a game ends
+// so "play again" opens a fresh room.
+let gateCode = null;
+
+// Session mode: `?local=1` (or the `?play=1` dev shortcut) plays entirely in
+// the browser (localSession, no server); anything else is the networked
+// netSession — a friend's link carries `?c=<CODE>`.
+const params = new URLSearchParams(location.search);
+const LOCAL_MODE = params.get('local') === '1' || params.get('play') === '1';
+
+// A name input that came in empty (online mode) gets a random fun name.
+const FUN_NAMES = ['Cocoa', 'Biscuit', 'Waffles', 'Nutmeg', 'Hazel', 'Milo', 'Clover', 'Chestnut', 'Pecan', 'Sunny', 'Dutch', 'Bramble'];
+function randomName() {
+  return FUN_NAMES[Math.floor(Math.random() * FUN_NAMES.length)];
+}
+const GATE_REASONS = {
+  'no-such-room': "That code doesn't match any open game — check with your host.",
+  'room-full': 'That game is full (4 players max).',
+  'room-over': 'That game is already over.',
+};
 
 // ---- tiny DOM helpers ----------------------------------------------------------
 const $ = (sel) => document.querySelector(sel);
@@ -346,33 +371,61 @@ function updatePreview() {
 function startGame(sameSeed) {
   if (session) session.destroy();
   if (unsub) unsub();
+  if (fallbackTimer) {
+    clearTimeout(fallbackTimer);
+    fallbackTimer = null;
+  }
   mode = null;
   buildKind = null;
   lastRollKey = '';
+  shareBuilt = false;
+  netFallback = false;
   $('#game-mods').textContent = '';
 
   const players = config.players.map((p, i) => ({
     name: p.name || 'Player ' + (i + 1),
     color: PLAYER_COLORS[i % PLAYER_COLORS.length],
   }));
-  // v1: at least one human (you) and at least one bot
+  // v1: at least one human (you); local mode also wants at least one bot
   if (!players.length) return toast('Add yourself first');
-  if (!config.bots.length) return toast('Add at least one bot');
+  if (LOCAL_MODE && !config.bots.length) return toast('Add at least one bot');
 
-  session = localSession({
-    players,
-    bots: config.bots.map((b) => ({
-      name: b.name || 'Bot',
-      personality: b.personality,
-      level: b.level,
-    })),
-    map: config.map,
-    mods: config.mods, // engine clamps via getMods — bad panel values can't crash
-    seed: sameSeed ? config.seed : 1 + Math.floor(Math.random() * 999999),
-  });
-  // The first {type:'state'} message (localSession re-emits on subscribe)
-  // drives everything — the UI never touches the Game directly, so a
-  // networked netSession is a drop-in.
+  const bots = config.bots.map((b) => ({
+    name: b.name || 'Bot',
+    personality: b.personality,
+    level: b.level,
+  }));
+  const seed = sameSeed ? config.seed : 1 + Math.floor(Math.random() * 999999);
+
+  if (LOCAL_MODE) {
+    session = localSession({ players, bots, map: config.map, mods: config.mods, seed });
+  } else {
+    const name = (players[0].name || '').trim() || randomName();
+    session = netSession({
+      code: gateCode || null,
+      name,
+      color: players[0].color,
+      bots,
+      map: config.map,
+      mods: config.mods, // engine clamps via getMods — bad panel values can't crash
+      seed,
+    });
+    // Resilience: if the server doesn't answer within ~5s, fall back to a
+    // local game so the screen is never blank.
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = null;
+      if (netFallback || session.destroyed || session.code) return;
+      if (unsub) unsub();
+      session.destroy();
+      netFallback = true;
+      toast('online unavailable — playing locally');
+      session = localSession({ players, bots, map: config.map, mods: config.mods, seed });
+      unsub = session.on(onMessage);
+    }, 5000);
+  }
+  // The first {type:'state'} message (localSession re-emits on subscribe;
+  // netSession emits the room's state) drives everything — the UI never
+  // touches the Game directly, so both sessions are interchangeable.
   unsub = session.on(onMessage);
   show('game');
 }
@@ -395,9 +448,18 @@ function onMessage(msg) {
     if (key !== prevKey && state.lastRoll) spinDice($('#dice'), state.lastRoll);
     else setDice($('#dice'), state.lastRoll);
   } else if (msg.type === 'end') {
+    gateCode = null; // this room is finished — "play again" opens a fresh one
     renderWin();
   } else if (msg.type === 'error') {
+    // A join that the server refused: keep the gate up and say why.
+    if (!LOCAL_MODE && !netFallback && GATE_REASONS[msg.error]) {
+      relockGate(msg.error);
+      return;
+    }
     toast(msg.error);
+  }
+  if (msg.type === 'state' && session && session.host && session.code && !netFallback) {
+    ensureShareBox();
   }
 }
 
@@ -702,6 +764,82 @@ function renderWin() {
   show('win');
 }
 
+// ---- online extras: share link + re-locking the gate ---------------------------------
+// The host's "share this link" box: the full ?c=<CODE> URL + a copy button.
+function ensureShareBox() {
+  if (shareBuilt || !session || !session.code) return;
+  shareBuilt = true;
+  const url = location.origin + location.pathname + '?c=' + session.code;
+  // Put the code in the address bar — this URL is the shareable one.
+  try {
+    history.replaceState(null, '', location.pathname + '?c=' + session.code);
+  } catch (e) {
+    /* file:// or sandboxed — the share box still shows the full URL */
+  }
+  const box = el('div', 'card share-box');
+  box.id = 'share-box';
+  box.innerHTML =
+    '<h2>Share this link</h2>' +
+    '<p class="mod-note">Send it to a friend — they join your game (4 seats max, bots included).</p>' +
+    '<div class="share-url">' + url + '</div>';
+  const copy = el('button', 'btn', 'Copy link');
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      toast('Link copied — send it to a friend');
+    } catch (e) {
+      const u = box.querySelector('.share-url');
+      const range = document.createRange();
+      range.selectNodeContents(u);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      try {
+        document.execCommand('copy');
+        toast('Link copied — send it to a friend');
+      } catch (e2) {
+        toast('Copy failed — select and copy the link above');
+      }
+    }
+  });
+  box.append(copy);
+  const side = $('#game .side');
+  if (side) side.prepend(box);
+  else document.querySelector('#game').append(box);
+}
+
+// A join the server refused (bad/full/over room): hide the game, bring the
+// gate's lock screen back up with the reason, and re-arm it.
+function relockGate(reason) {
+  if (fallbackTimer) {
+    clearTimeout(fallbackTimer);
+    fallbackTimer = null;
+  }
+  if (session) session.destroy();
+  if (unsub) unsub();
+  session = null;
+  state = null;
+  netFallback = false;
+  $('#app').hidden = true;
+  show('setup'); // hide game/win behind the gate
+  const gate = initGate($('#gate'), { forceLock: true, reason: GATE_REASONS[reason] || null });
+  gate.promise.then((code) => {
+    gateCode = code;
+    afterGate();
+  });
+}
+
+// Runs once the gate unlocks (fresh load or re-lock).
+function afterGate() {
+  $('#app').hidden = false;
+  show('setup');
+  try {
+    if (new URLSearchParams(location.search).get('play')) startGame(false);
+  } catch (e) {
+    console.error('[catow] auto-start failed', e);
+  }
+}
+
 // ---- boot -----------------------------------------------------------------------------
 function boot() {
   buildSetup();
@@ -740,14 +878,10 @@ function boot() {
   });
 
   // gate: only reveal the game after a code
-  // (?play=1 is a dev shortcut — jump straight into a fresh game after the gate)
-  initGate($('#gate')).promise.then(() => {
-    show('setup');
-    try {
-      if (new URLSearchParams(location.search).get('play')) startGame(false);
-    } catch (e) {
-      console.error('[catow] auto-start failed', e);
-    }
+  // (?play=1 / ?local=1 are dev shortcuts — jump straight into a fresh local game)
+  initGate($('#gate')).promise.then((code) => {
+    gateCode = code;
+    afterGate();
   });
 }
 

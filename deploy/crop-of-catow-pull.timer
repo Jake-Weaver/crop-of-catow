@@ -1,0 +1,15 @@
+# Crop of Catow — pull timer (mirror of cropofnow-pull.timer: 1 min).
+#
+# Installs to /etc/systemd/system/crop-of-catow-pull.timer, then:
+#   systemctl daemon-reload && systemctl enable --now crop-of-catow-pull.timer
+# Pushing to main on the repo therefore deploys within ~1 minute.
+
+[Unit]
+Description=Crop of Catow - pull the repo every minute (and on boot)
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+
+[Install]
+WantedBy=timers.target

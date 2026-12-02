@@ -1,0 +1,19 @@
+# Crop of Catow — repo pull (mirror of cropofnow-pull.service)
+#
+# Installs to /etc/systemd/system/crop-of-catow-pull.service. Fired every
+# minute by crop-of-catow-pull.timer. Runs pull.sh as bobweaver:
+#   - git -C /opt/crop-of-catow pull -q --ff-only   (git refuses root:
+#     "dubious ownership" — same reason cropofnow runs as bobweaver)
+#   - if server/ changed: npm install + restart catow-ws (web/ is served
+#     straight from the checkout by Caddy, so no restart needed for it)
+#
+# The restart needs this sudoers rule (write to /etc/sudoers.d/catow-pull,
+# chmod 0440):
+#   bobweaver ALL=(root) NOPASSWD: /usr/bin/systemctl restart catow-ws.service
+
+[Unit]
+Description=Crop of Catow - git pull main + restart catow-ws when server/ changed
+
+[Service]
+User=bobweaver
+ExecStart=/opt/crop-of-catow/deploy/pull.sh

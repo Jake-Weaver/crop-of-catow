@@ -56,11 +56,19 @@ export function codeFromUrl() {
 }
 
 // ---- gate UI ------------------------------------------------------------------
-// initGate(mount) -> { promise, unlock(code) }
+// initGate(mount, opts) -> { promise, unlock(code) }
 //   Shows the lock screen in `mount` (unless a code is already stored or in the
 //   URL — then it validates and unlocks immediately). `promise` resolves with
 //   the code once unlocked; `unlock(code)` is called by the paste form.
-export function initGate(mount) {
+//
+//   opts (stage 4, online mode):
+//     forceLock: true  — never auto-unlock from stored/URL code. Used after a
+//                        server join error (room gone / full / over): a stale
+//                        stored code or the URL's own ?c= must not re-open a
+//                        room the server just said no to.
+//     reason: string   — shown in the error line under the paste form instead
+//                        of the default hint.
+export function initGate(mount, opts = {}) {
   let resolveFn = null;
   const promise = new Promise((res) => (resolveFn = res));
 
@@ -75,7 +83,14 @@ export function initGate(mount) {
     }
   };
 
-  renderLock(mount);
+  renderLock(mount, opts.reason || null);
+
+  // A forced lock (re-lock after a server join error) skips the auto-unlock:
+  // the stored code and the URL's ?c= are exactly what the server just
+  // rejected, so only an explicit unlock() may pass.
+  if (opts.forceLock) {
+    return { promise, unlock: (code) => finish(code, true) };
+  }
 
   const urlCode = codeFromUrl();
   const stored = storedCode();
@@ -86,7 +101,9 @@ export function initGate(mount) {
   return { promise, unlock: (code) => finish(code, true) };
 }
 
-function renderLock(mount) {
+// reason: an optional pre-shown error line (a join was attempted and the
+// server refused it — "That room is over.", "That room is full.", etc.).
+function renderLock(mount, reason) {
   mount.hidden = false;
   mount.innerHTML = `
     <div class="gate-card">
@@ -107,6 +124,11 @@ function renderLock(mount) {
   const input = mount.querySelector('#gate-code');
   const btn = mount.querySelector('#gate-unlock');
   const err = mount.querySelector('.gate-error');
+
+  if (reason) {
+    err.hidden = false;
+    err.textContent = reason;
+  }
 
   const tryCode = async () => {
     const code = input.value.trim();
