@@ -5,6 +5,7 @@ import assert from 'node:assert';
 import {
   generateBoard,
   ARCHETYPES,
+  NUMBER_BAG_SPEC,
 } from './maps.js';
 import { Game } from './engine.js';
 import { listPresets } from './mods.js';
@@ -60,6 +61,59 @@ test('archetype profiles', () => {
   assert.strictEqual(ports(long), 5);
   assert.ok(deserts(desert) >= 2 && deserts(desert) <= 3, 'desert-heavy desert count');
   assert.strictEqual(ports(desert), 3);
+});
+
+// 2b. New archetypes (river, dense): valid 19-hex boards with a subset of the
+// standard number distribution (each count within the bag spec, at least one
+// 7 on the robber hex), valid ports, and deterministic across two runs.
+test('new archetypes: river + dense are valid and deterministic', () => {
+  for (const arch of ['river', 'dense']) {
+    const a = JSON.stringify(generateBoard(99, arch));
+    const b = JSON.stringify(generateBoard(99, arch));
+    assert.strictEqual(a, b, arch + ' not deterministic on seed');
+    const board = generateBoard(99, arch);
+    assert.strictEqual(board.hexes.length, 19, arch + ' hex count');
+    assert.ok(board.hexes.some((h) => h.number === 7), arch + ' has no 7');
+    assert.strictEqual(board.hexes[board.robberHex].number, 7, arch + ' robber hex is not a 7');
+    // Number distribution: a subset of the standard bag, every count within spec.
+    const counts = {};
+    for (const h of board.hexes) if (h.number > 0) counts[h.number] = (counts[h.number] || 0) + 1;
+    for (const n of Object.keys(NUMBER_BAG_SPEC)) {
+      assert.ok((counts[n] || 0) <= NUMBER_BAG_SPEC[n], arch + ' has more ' + n + 's than the bag allows');
+    }
+    // Ports: every ported hex has exactly one port entry; count matches the profile.
+    const portHexes = board.hexes.filter((h) => h.ports.length);
+    for (const h of portHexes) assert.strictEqual(h.ports.length, 1, arch + ' hex with >1 port');
+    assert.strictEqual(board.ports.length, portHexes.length, arch + ' ports list mismatch');
+  }
+});
+
+// 2c. New archetype profiles (desert + port counts + flavors).
+test('new archetype profiles (river, dense)', () => {
+  const anyPorts = (b) => b.hexes.filter((h) => h.ports.some((p) => p.kind === 'any')).length;
+  const deserts = (b) => b.hexes.filter((h) => h.resource === 'DESERT').length;
+  const portCount = (b) => b.hexes.filter((h) => h.ports.length).length;
+  const river = generateBoard(99, 'river');
+  const dense = generateBoard(99, 'dense');
+  assert.strictEqual(deserts(river), 1, 'river keeps the classic single desert');
+  assert.strictEqual(portCount(river), 6, 'river has 6 ports');
+  assert.strictEqual(anyPorts(river), 3, 'river has three 3:1-any ports');
+  // Cluster flavor: two of river's 3:1-any ports sit on spatially adjacent hexes.
+  const anyHexes = river.hexes.filter((h) => h.ports.some((p) => p.kind === 'any')).map((h) => h.index);
+  const cellAt = (i) => river.hexes[i];
+  const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, -1], [-1, 1]];
+  const adjacent = (i, j) =>
+    DIRS.some(([dr, dq]) => cellAt(i).r + dr === cellAt(j).r && cellAt(i).q + dq === cellAt(j).q);
+  assert.ok(
+    anyHexes.some((i) => anyHexes.some((j) => i !== j && adjacent(i, j))),
+    'river any-ports are clustered (at least two adjacent)'
+  );
+  assert.strictEqual(deserts(dense), 0, 'dense island has no desert');
+  assert.strictEqual(portCount(dense), 5, 'dense island has 5 ports');
+  const ore = dense.hexes.filter((h) => h.resource === 'ORE').length;
+  const peanuts = dense.hexes.filter((h) => h.resource === 'PEANUTS').length;
+  assert.strictEqual(ore, 4, 'dense has the weighted 4 ore');
+  assert.strictEqual(peanuts, 4, 'dense has the weighted 4 peanuts');
 });
 
 // 3. 3-player game: rolls, builds, trades with correct resource deductions.

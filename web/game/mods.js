@@ -22,6 +22,12 @@ export const PRESETS = {
   peanutBoom: { ...DEFAULT_MODS, extraPeanuts: true, startResources: { ...DEFAULT_MODS.startResources, PEANUTS: 4 } },
   hardMode: { ...DEFAULT_MODS, targetScore: 12, tradeRatio: 3 },
   quickGame: { ...DEFAULT_MODS, targetScore: 6 },
+  // fastGame: a snappier game than quickGame — win at 7 with cheap 1:1 bank
+  // trades so the economy never stalls on trading.
+  fastGame: { ...DEFAULT_MODS, targetScore: 7, tradeRatio: 1 },
+  // hardcore: win at 12, punishing 4:1 trades, a random robber steal on 50%
+  // of non-7 rolls, and a +3-peanut start as the only consolation.
+  hardcore: { ...DEFAULT_MODS, targetScore: 12, tradeRatio: 4, robberLuck: 0.5, extraPeanuts: true },
 };
 
 // listPresets() -> names of the available presets.

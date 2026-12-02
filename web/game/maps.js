@@ -15,7 +15,7 @@ export const NUMBER_BAG_SPEC = {
 };
 
 // Map archetypes and their coastline / port profile.
-export const ARCHETYPES = ['standard', 'long-coast', 'desert-heavy'];
+export const ARCHETYPES = ['standard', 'long-coast', 'desert-heavy', 'river', 'dense'];
 
 // --- Seeded PRNG (mulberry32) ------------------------------------------------
 export function mulberry32(seed) {
@@ -76,11 +76,23 @@ function isCoastline(cells) {
 }
 
 // --- Resource + number assignment -------------------------------------------
-function resourceBag(count) {
+// Per-archetype resource weighting (new archetypes only; every other archetype
+// keeps the classic default bag below, so their boards are unchanged).
+//   river — a fertile river valley: more WOOD (river forest) + PEANUTS (rich
+//           soil), less BRICK/ORE.
+//   dense — a resource-dense island: heavier ORE + PEANUTS, no desert hex.
+const RESOURCE_WEIGHTS = {
+  river: { SHEEP: 4, WOOD: 5, BRICK: 2, PEANUTS: 5, ORE: 2 }, // 18
+  dense: { SHEEP: 3, BRICK: 4, WOOD: 4, PEANUTS: 4, ORE: 4 }, // 19
+};
+
+function resourceBag(count, weights) {
   // Enough of each resource for `count` non-desert hexes, classic-ish weighting.
-  const base = [
-    ['SHEEP', 4], ['WOOD', 4], ['BRICK', 3], ['PEANUTS', 3], ['ORE', 4],
-  ];
+  const base = weights
+    ? Object.keys(weights).map((res) => [res, weights[res]])
+    : [
+        ['SHEEP', 4], ['WOOD', 4], ['BRICK', 3], ['PEANUTS', 3], ['ORE', 4],
+      ];
   let bag = [];
   for (const [res, n] of base) for (let k = 0; k < n; k++) bag.push(res);
   // If we need more than 18 (never happens), top up round-robin.
@@ -124,7 +136,9 @@ export function generateBoard(seed, archetype = 'standard') {
 
   const desertCount =
     archetype === 'desert-heavy' ? (2 + Math.floor(rng() * 2)) // 2 or 3
-    : 1;
+    : archetype === 'dense'
+      ? 0 // dense island: every hex is a resource hex
+      : 1;
 
   // Choose which hexes are desert (interior hexes preferred so the coastline
   // stays usable for ports). Deterministic given the RNG stream.
@@ -151,10 +165,19 @@ export function generateBoard(seed, archetype = 'standard') {
 
   const nonDesert = cells.map((_, i) => i).filter((i) => !desertIdx.has(i));
 
-  // Resources for non-desert hexes.
-  const resBag = shuffle(resourceBag(nonDesert.length), rng);
+  // Resources for non-desert hexes (new archetypes may use their own weighting).
+  const resBag = shuffle(resourceBag(nonDesert.length, RESOURCE_WEIGHTS[archetype]), rng);
   // Numbers: guarantee the robber hex is a 7; fill the rest from the bag.
-  const numBag = shuffle(numberBag(), rng);
+  // New archetypes keep a STRICTLY valid distribution: the robber's 7 is
+  // reserved, so one 7 is removed from the draw bag and every number on the
+  // board stays within NUMBER_BAG_SPEC. (Existing archetypes keep their
+  // original behavior — they may draw up to 4 extra 7s from the bag.)
+  const shuffledNumbers = shuffle(numberBag(), rng);
+  let numBag = shuffledNumbers;
+  if (archetype === 'river' || archetype === 'dense') {
+    const sevenIdx = shuffledNumbers.indexOf(7);
+    if (sevenIdx >= 0) numBag = shuffledNumbers.filter((_, i) => i !== sevenIdx);
+  }
 
   const hexes = cells.map((c, i) => ({
     index: i,
@@ -183,6 +206,8 @@ export function generateBoard(seed, archetype = 'standard') {
     standard: { count: 4, any: 2, ratio: 2 },
     'long-coast': { count: 5, any: 2, ratio: 3 },
     'desert-heavy': { count: 3, any: 1, ratio: 2 },
+    river: { count: 6, any: 3, ratio: 3 }, // three 3:1-any ports in a coastal cluster + 2:1 spread
+    dense: { count: 5, any: 2, ratio: 3 }, // island trade: a full complement of ports
   };
   const prof = portProfiles[archetype] || portProfiles.standard;
 
@@ -191,16 +216,46 @@ export function generateBoard(seed, archetype = 'standard') {
   const portHexes = shuffle(coastIdx, rng).slice(0, prof.count);
   const portHexSet = new Set(portHexes);
 
-  // Port types: first `any` hexes get 3:1-any; the rest get 2:1 of a random resource.
-  portHexes.forEach((hi, k) => {
-    let port;
-    if (k < prof.any) {
-      port = portAny();
-    } else {
-      port = portRatio(RESOURCES[Math.floor(rng() * RESOURCES.length)]);
+  if (archetype === 'river') {
+    // River flavor: the 3:1-any ports sit in a coastal CLUSTER — anchor on the
+    // first shuffled coast hex, then grow the cluster along the coast (only
+    // hexes spatially adjacent to an existing cluster member). Rarely the
+    // cluster can't fill spatially; top up from the shuffled list so the
+    // port count stays exact. The 2:1 ports scatter over the remaining hexes.
+    const coastalKeys = new Set(coastIdx.map((i) => cellKey(cells[i].r, cells[i].q)));
+    const cluster = [portHexes[0]];
+    for (let k = 1; k < portHexes.length && cluster.length < prof.any; k++) {
+      const hi = portHexes[k];
+      const hiKey = cellKey(cells[hi].r, cells[hi].q);
+      const touches = cluster.some((ci) =>
+        DIRS.some(([dr, dq]) => coastalKeys.has(cellKey(cells[ci].r + dr, cells[ci].q + dq)) && cellKey(cells[ci].r + dr, cells[ci].q + dq) === hiKey)
+      );
+      if (touches) cluster.push(hi);
     }
-    hexes[hi].ports.push(port);
-  });
+    for (let k = 0; k < portHexes.length && cluster.length < prof.any; k++) {
+      if (!cluster.includes(portHexes[k])) cluster.push(portHexes[k]);
+    }
+    const ratioHexes = [];
+    for (const hi of portHexes) {
+      if (ratioHexes.length >= prof.ratio) break;
+      if (!cluster.includes(hi)) ratioHexes.push(hi);
+    }
+    cluster.forEach((hi) => hexes[hi].ports.push(portAny()));
+    ratioHexes.forEach((hi) =>
+      hexes[hi].ports.push(portRatio(RESOURCES[Math.floor(rng() * RESOURCES.length)]))
+    );
+  } else {
+    // Port types: first `any` hexes get 3:1-any; the rest get 2:1 of a random resource.
+    portHexes.forEach((hi, k) => {
+      let port;
+      if (k < prof.any) {
+        port = portAny();
+      } else {
+        port = portRatio(RESOURCES[Math.floor(rng() * RESOURCES.length)]);
+      }
+      hexes[hi].ports.push(port);
+    });
+  }
 
   const ports = portHexSet;
   return { hexes, ports: [...portHexSet], robberHex };
