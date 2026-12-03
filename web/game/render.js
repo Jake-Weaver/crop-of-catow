@@ -410,18 +410,25 @@ export function renderBoard(container, state, view = {}) {
   }
 
   // --- invisible click targets (vertices, edges) on top of everything ---
-  if (view.onVertex) {
-    for (const vt of v0) {
-      parts.push(`<circle cx="${vt.x}" cy="${vt.y}" r="0.52" class="hit" data-v="${vt.id}"/>`);
-    }
-  }
-  if (view.onEdge) {
+  // Hit priority: road hit-lines run straight through the center of every
+  // vertex circle, so whichever is drawn LAST wins the overlap. During the
+  // SETTLEMENT piece of the draft, vertices must win (a click in the middle
+  // of a corner's circle places the settlement); for road pieces and normal
+  // play, edges win (a click near a vertex builds the road).
+  const vertexHits = [];
+  if (view.onVertex)
+    for (const vt of v0)
+      vertexHits.push(`<circle cx="${vt.x}" cy="${vt.y}" r="0.52" class="hit" data-v="${vt.id}"/>`);
+  const edgeHits = [];
+  if (view.onEdge)
     for (let e = 0; e < s.edges.length; e++) {
       const ed = s.edges[e];
       const a = v0[ed.a], b = v0[ed.b];
-      parts.push(`<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" class="hit hit-line" data-edge="${e}"/>`);
+      edgeHits.push(`<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" class="hit hit-line" data-edge="${e}"/>`);
     }
-  }
+  const settlePiece = s.placement && s.placement.piece === 'settlement';
+  if (settlePiece) parts.push(...edgeHits, ...vertexHits);
+  else parts.push(...vertexHits, ...edgeHits);
   if (legalH.size) {
     parts.push(`<g class="robber-mode">`);
     for (const hi of legalH) parts.push(`<polygon points="${hexCorners(s.hexes[hi].r, s.hexes[hi].q).map((p) => `${p.x},${p.y}`).join(' ')}" class="hex-legal" data-hex="${hi}"/>`);

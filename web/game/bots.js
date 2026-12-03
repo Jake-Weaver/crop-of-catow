@@ -446,6 +446,22 @@ function pickBest(cands, hard) {
   return best;
 }
 
+// Cap on resource transactions (buy + trade) a bot makes in one turn. On a
+// walled-in board (no legal build) an uncapped bot spins on buys/trades
+// forever and never ends its turn, so the engine's anti-stall counter (which
+// advances per turn) can't trip and the game runs to the action cap. Capping
+// forces the bot to pass, ending the turn. Builds and dev-card plays are
+// board progress and are NOT counted against the cap.
+const TX_CAP = 5;
+function capTx(bot, game, act) {
+  if (act.type !== 'buy' && act.type !== 'trade') return act;
+  const s = game.state;
+  if (s.turnCount !== bot._turnCount) { bot._turnCount = s.turnCount; bot._tx = 0; }
+  if (bot._tx >= TX_CAP) return { type: 'pass' };
+  bot._tx++;
+  return act;
+}
+
 export function chooseBotAction(bot, game) {
   const s = game.state;
   if (s.winner) return { type: 'pass' }; // defensive: nothing to do
@@ -459,7 +475,7 @@ export function chooseBotAction(bot, game) {
     (a) => a.type === 'build' || a.type === 'buy' || a.type === 'playDevCard'
   );
   if (bot.level === 'easy' && legal.length && game.rng() < 0.4) {
-    return legal[Math.floor(game.rng() * legal.length)];
+    return capTx(bot, game, legal[Math.floor(game.rng() * legal.length)]);
   }
 
   // Candidates: builds + dev-card plays from the engine's legal list, plus
@@ -505,7 +521,7 @@ export function chooseBotAction(bot, game) {
   if (tOk) finals.push(bestTrade);
   if (dOk) finals.push(bestDev);
   if (!finals.length) return { type: 'pass' };
-  return pickBest(finals, hard).action;
+  return capTx(bot, game, pickBest(finals, hard).action);
 }
 
 // ---- convenience: drive a whole turn ------------------------------------------

@@ -141,32 +141,47 @@ function vertexOccupants(s, v) {
     (n, p) => n + (p.settlements.includes(v) ? 1 : 0) + (p.cities.includes(v) ? 1 : 0), 0
   );
 }
+// A corner holds at most ONE building (settlement or city, anyone's) — with
+// the road rule (roads can never sit on another player's building) a shared
+// corner would be "road-dead", so the engine forbids it (engine.js
+// _placementSettlementLegal + build()).
 function vertexFreeForSettlement(s, v) {
-  if (vertexOccupants(s, v) >= 2) return false;
+  if (vertexOccupants(s, v) >= 1) return false;
   const adj = s.vertexAdj[v] || [];
   return !adj.some((u) => s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u)));
 }
 // ---- opening-placement legality (mirrors the engine's checks, so the same
 // corners/edges glow for the human as are legal server-side) -------------------
 function placementSettlementLegal(s, me, v) {
-  // The engine's placeSettlement() rejects a corner that already has YOUR
-  // building, so that corner must not glow (even though the "max 2 per
-  // vertex" rule leaves room for a second occupant).
-  if (me.settlements.includes(v) || me.cities.includes(v)) return false;
+  // Corners hold one building at most (mirrors the engine), plus the
+  // interior/adjacency checks.
   if (!vertexFreeForSettlement(s, v)) return false;
   // interior corners (3+ touching hexes) never get an opening settlement.
   return s.vertices[v].hexes.length <= 2;
 }
+// No other player's building may sit on either endpoint of a road (your own
+// endpoint is what the road extends from, so that's fine) — mirrors the
+// engine's _roadEndpointClear, which gates every road placement (draft,
+// build, roadBuilder).
+function roadEndpointClear(s, me, ed) {
+  for (const v of [ed.a, ed.b])
+    for (const q of s.players) {
+      if (q.id === me.id) continue;
+      if (q.settlements.includes(v) || q.cities.includes(v)) return false;
+    }
+  return true;
+}
 function placementRoadLegal(s, me, e) {
   const ed = s.edges[e];
   if (s.players.some((q) => q.roads.includes(e))) return false; // already owned
-  // Opening-draft rule (mirrors the engine): road #1 (round 1) goes out of
-  // your SECOND (most recent) settlement, road #2 (round 2) out of the first;
-  // a late joiner with one settlement uses it for both.
+  // Opening-draft rule (mirrors the engine): each road is placed immediately
+  // after the settlement it goes on, so it must touch your MOST RECENT
+  // settlement (round 1 -> first, round 2 -> second); a late joiner with
+  // one settlement uses it.
   const n = me.settlements.length;
-  const req = !n ? null : s.placement && s.placement.round === 1
-    ? me.settlements[n - 1] : me.settlements[0];
+  const req = !n ? null : me.settlements[n - 1];
   if (req != null && ed.a !== req && ed.b !== req) return false;
+  if (!roadEndpointClear(s, me, ed)) return false;
   return (
     me.settlements.includes(ed.a) || me.cities.includes(ed.a) ||
     me.settlements.includes(ed.b) || me.cities.includes(ed.b)
@@ -190,6 +205,7 @@ function postDraftSettlementLegal(s, me, v) {
 function roadBuilderLegal(s, me, e) {
   if (s.players.some((q) => q.roads.includes(e))) return false;
   const ed = s.edges[e];
+  if (!roadEndpointClear(s, me, ed)) return false;
   return (
     me.settlements.includes(ed.a) || me.cities.includes(ed.a) ||
     me.settlements.includes(ed.b) || me.cities.includes(ed.b)
@@ -206,7 +222,7 @@ function legalSpots(s, me) {
       const owned =
         me.settlements.includes(ed.a) || me.cities.includes(ed.a) ||
         me.settlements.includes(ed.b) || me.cities.includes(ed.b);
-      if (owned) out.edges.add(e);
+      if (owned && roadEndpointClear(s, me, ed)) out.edges.add(e);
     }
   }
   return out;
@@ -731,7 +747,8 @@ function renderGame() {
   if (s.winner) {
     banner.innerHTML = 'Game over';
   } else if (s.placement) {
-    // Opening placement: going around the table, 2 settlements each, then
+    // Opening placement: going around the table, each player places a
+    // settlement and then immediately a road on it (2 of each) —
     // 2 roads each — free, in turn order.
     const piece = s.placement.piece;
     const target = piece === 'settlement' ? 'corner' : 'edge';
@@ -888,7 +905,7 @@ function onEdgeClick(e) {
     const ed = s.edges[e];
     const owned = me.settlements.includes(ed.a) || me.cities.includes(ed.a) ||
       me.settlements.includes(ed.b) || me.cities.includes(ed.b);
-    if (!owned) return;
+    if (!owned || !roadEndpointClear(s, me, ed)) return;
   }
   session.send({ type: 'build', kind: 'road', cell: e });
   mode = null;

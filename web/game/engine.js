@@ -28,12 +28,14 @@
 //     .clone()
 //     .state              plain-JSON-serializable game state
 //
-// Opening placement: after .start(), players place 2 settlements each (turn
-// order) then 2 roads each (turn order) via placeSettlement / placeRoad.
+// Opening placement (snake draft): after .start(), going around the table
+// each player places a settlement and then IMMEDIATELY places a road on that
+// settlement — settle, road, settle, road (2 of each) via
+// placeSettlement / placeRoad.
 // state.placement = {piece:'settlement'|'road', round:1|2, step} | null.
-// Draft road rule: road #1 (road round 1) must touch the player's SECOND
-// (most recently placed) settlement; road #2 (round 2) the FIRST — a player
-// can never put both roads on the same settlement.
+// Draft road rule: each road is placed immediately after the settlement it
+// goes on, so a round-r road must touch the settlement placed in round r;
+// a player can never put both roads on the same settlement.
 // Post-draft settlement rule: a settlement may only be BUILT on a vertex
 // adjacent to at least one of the player's own roads (and, as before, not
 // edge-adjacent to any other settlement/city).
@@ -154,6 +156,8 @@ export class Game {
       devPlayed: false, // one dev card per turn (reset on pass)
       log: [], // per-roll entries, most recent LOG_CAP (see STATE.md)
       stats: { rolls: {}, resReceived: {}, rollHistory: [], standings: null },
+      stall: 0, // consecutive turns without any build/dev progress
+      turnProgress: false, // true if the current turn produced one (anti-stall)
       timers: this.timers, // {turn, placement} seconds (0 = off) — set by the host
       paused: false, // transport-level flag (the server/session toggles it)
     };
@@ -204,8 +208,9 @@ export class Game {
     s.log = [];
     s.devPlayed = false;
 
-    // Real opening placement: 2 settlements each (turn order), then 2 roads
-    // each (turn order). Players drive it with placeSettlement / placeRoad.
+    // Real opening placement (the snake draft): each player places a
+    // settlement, then immediately a road on that settlement, twice.
+    // Players drive it with placeSettlement / placeRoad.
     s.placement = { piece: 'settlement', round: 1, step: 0 };
     this._recomputeBonuses();
     s.started = true;
@@ -213,15 +218,18 @@ export class Game {
   }
 
   // ---- opening placement -----------------------------------------------------
-  // Settlement legality: empty vertex, touching at most 2 hexes, not adjacent
+  // Settlement legality: EMPTY vertex (no settlement/city of any player may
+  // share a corner — with the road rule below, a shared corner is "road-dead"
+  // and could deadlock a draft road), touching at most 2 hexes, not adjacent
   // (via an edge) to any existing settlement/city of any player.
   // Road legality: edge not yet taken by any road, adjacent to one of the
   // placer's own settlements/cities (occupying an edge also forbids a second
-  // road of any player's on it). DRAFT ROAD RULE: in the road phase, road #1
-  // (round 1) must touch the placer's SECOND (most recently placed)
-  // settlement and road #2 (round 2) the FIRST — both roads can never sit on
-  // the same settlement. (A late joiner with one settlement + one road
-  // places next to its only settlement.)
+  // road of any player's on it). DRAFT ROAD RULE: each road is placed
+  // IMMEDIATELY after the settlement it goes on (settle, road, settle,
+  // road), so a round-r road must touch the settlement placed in round r —
+  // the most recently placed one; both roads can never sit on the same
+  // settlement. (A late joiner with one settlement + one road places next
+  // to its only settlement.)
   _placementSettlementLegal(v) {
     const s = this.state;
     if (!Number.isInteger(v) || v < 0 || v >= s.vertices.length) return false;
@@ -229,7 +237,7 @@ export class Game {
       (n, q) => n + (q.settlements.includes(v) ? 1 : 0) + (q.cities.includes(v) ? 1 : 0),
       0
     );
-    if (here >= 2) return false;
+    if (here >= 1) return false; // corners hold at most ONE building
     if (s.vertices[v].hexes.length > 2) return false;
     return !(s.vertexAdj[v] || []).some((u) =>
       s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u))
@@ -242,15 +250,33 @@ export class Game {
     const ed = s.edges[e];
     if (s.placement && s.placement.piece === 'road') {
       const n = p.settlements.length;
-      // road #1 (round 1) -> most recent settlement; road #2 (round 2) -> first.
-      const req = !n ? null : s.placement.round === 1 ? p.settlements[n - 1] : p.settlements[0];
+      // Draft rule: the road goes on the settlement JUST placed (in the new
+      // settle→road order, that's always the most recent one: round 1 ->
+      // settlements[0], round 2 -> settlements[1]).
+      const req = !n ? null : p.settlements[n - 1];
       if (req != null && ed.a !== req && ed.b !== req)
         return false;
     }
+    if (!this._roadEndpointClear(p, ed)) return false;
     return (
       p.settlements.includes(ed.a) || p.cities.includes(ed.a) ||
       p.settlements.includes(ed.b) || p.cities.includes(ed.b)
     );
+  }
+  // A road must never sit on another player's building: neither endpoint of
+  // the edge may hold a settlement/city that belongs to someone else (an
+  // endpoint with the PLACER's own building is fine — that's what the road
+  // extends from). Applies to every road placement: draft, post-draft build,
+  // and roadBuilder cards.
+  _roadEndpointClear(p, ed) {
+    const s = this.state;
+    for (const v of [ed.a, ed.b]) {
+      for (const q of s.players) {
+        if (q.id === p.id) continue;
+        if (q.settlements.includes(v) || q.cities.includes(v)) return false;
+      }
+    }
+    return true;
   }
   placeSettlement(playerId, cell) {
     const s = this.state;
@@ -275,8 +301,8 @@ export class Game {
     if (p.roads.includes(cell)) throw new Error('you already own that edge');
     if (!this._placementRoadLegal(p, cell))
       throw new Error(
-        'a road must touch the settlement it is assigned to (draft rule: ' +
-          'road #1 -> your second settlement, road #2 -> your first)'
+        'a road must touch the settlement you just placed (draft rule: each ' +
+          'road is placed immediately after its settlement)'
       );
     p.roads.push(cell);
     this._advancePlacement();
@@ -294,16 +320,14 @@ export class Game {
     }
     // Round complete — same turn order in every round (Catow keeps the simple
     // order; the official reversed round-2 order is a house-rule variant).
+    // Draft order: settle(1) -> road(1) -> settle(2) -> road(2).
     pl.step = 0;
     s.turn = 0;
-    if (pl.piece === 'settlement') {
-      if (pl.round === 1) pl.round = 2;
-      else {
-        pl.piece = 'road';
-        pl.round = 1;
-      }
-    } else if (pl.round === 1) pl.round = 2;
-    else {
+    if (pl.piece === 'settlement') pl.piece = 'road';
+    else if (pl.round === 1) {
+      pl.piece = 'settlement';
+      pl.round = 2;
+    } else {
       s.placement = null; // all placed — normal turns begin with player 0
       s.turn = 0;
     }
@@ -377,6 +401,13 @@ export class Game {
       default:
         throw new Error('unknown action type: ' + action.type);
     }
+    // Anti-stall: a build or actually PLAYING a dev card changes the board
+    // state and counts as progress for the turn. Rolls, bank trades, player
+    // trades, passes and even dev-card PURCHASES do not — in a walled-in game
+    // a bot can oscillate buying/holding dev cards forever, so only a real
+    // board change resets the stall.
+    if (action.type === 'build' || action.type === 'playDevCard')
+      s.turnProgress = true;
     this._recomputeBonuses();
     this.checkWin();
     return s;
@@ -386,6 +417,11 @@ export class Game {
     const s = this.state;
     if (playerId != null) this._assertTurn(playerId);
     if (s.rolled) throw new Error('already rolled this turn');
+    // Anti-stall: settle the PREVIOUS turn's progress into the stall counter
+    // at turn start. Every turn begins with a roll, so this advances exactly
+    // once per turn even when a player spins on buys/trades and never passes.
+    s.stall = s.turnProgress ? 0 : s.stall + 1;
+    s.turnProgress = false;
     let a = 1 + Math.floor(this.rng() * 6);
     let b = 1 + Math.floor(this.rng() * 6);
     let roll = a + b;
@@ -494,7 +530,7 @@ export class Game {
         (n, q) => n + (q.settlements.includes(v) ? 1 : 0) + (q.cities.includes(v) ? 1 : 0),
         0
       );
-      if (here >= 2) throw new Error('vertex full (max 2 settlements)');
+      if (here >= 1) throw new Error('that corner already has a building');
       // Not adjacent to any owned vertex (distance rule: every settlement /
       // city is at least one full vertex away).
       const near = (s.vertexAdj[v] || []).some((u) =>
@@ -523,6 +559,8 @@ export class Game {
       const owned = p.settlements.includes(edge.a) || p.cities.includes(edge.a) ||
         p.settlements.includes(edge.b) || p.cities.includes(edge.b);
       if (!owned) throw new Error('road needs an owned endpoint');
+      if (!this._roadEndpointClear(p, edge))
+        throw new Error('a road cannot sit on another player\'s settlement');
       pay(p.resources, cost);
       p.roads.push(e);
       this._logEvent(p, 'built a road');
@@ -555,6 +593,7 @@ export class Game {
     if (!Number.isInteger(e) || e < 0 || e >= s.edges.length) return false;
     if (s.players.some((q) => q.roads.includes(e))) return false;
     const ed = s.edges[e];
+    if (!this._roadEndpointClear(p, ed)) return false;
     return (
       p.settlements.includes(ed.a) || p.cities.includes(ed.a) ||
       p.settlements.includes(ed.b) || p.cities.includes(ed.b)
@@ -813,6 +852,22 @@ export class Game {
         return s.winner;
       }
     }
+    // Anti-stall endgame: if the last `stallTurns` turns (default 12, or
+    // mods.stallTurns; 0 = off) had NO build / dev-card progress, the game is
+    // deadlocked (e.g. both sides walled in by the settlement distance +
+    // road rules) — the highest score wins. A tie keeps the game going.
+    const limit = this.mods.stallTurns || 12;
+    if (limit > 0 && s.stall >= limit) {
+      const best = Math.max(...s.players.map((p) => this.score(p.id)));
+      const leaders = s.players.filter((p) => this.score(p.id) === best).map((p) => p.id);
+      if (leaders.length === 1) {
+        s.winner = leaders[0];
+        s.stats.standings = [...s.players]
+          .sort((x, y) => this.score(y.id) - this.score(x.id))
+          .map((q, i) => ({ rank: i + 1, id: q.id, name: q.name, score: this.score(q.id) }));
+        return s.winner;
+      }
+    }
     return null;
   }
 
@@ -855,9 +910,9 @@ export class Game {
     if (this._playerIndex(playerId) !== s.turn) return out;
     // During opening placement the only legal actions are the LEGAL
     // placement candidates (filtered — each still carries `ok: true` for
-    // callers that filter on it). Draft road rule applied: road #1 (round 1)
-    // must touch the player's SECOND (most recent) settlement, road #2 the
-    // FIRST.
+    // callers that filter on it). Draft road rule applied: in the
+    // settle→road→settle→road order, each road must touch the settlement
+    // JUST placed (road #1 -> settlement #1, road #2 -> settlement #2).
     if (s.placement) {
       const p = this._player(playerId);
       if (s.placement.piece === 'settlement') {
@@ -888,7 +943,8 @@ export class Game {
                 const owned =
                   p.settlements.includes(ed.a) || p.cities.includes(ed.a) ||
                   p.settlements.includes(ed.b) || p.cities.includes(ed.b);
-                if (owned && !p.roads.includes(e)) out.push({ type: 'build', kind, cell: e });
+                if (owned && !p.roads.includes(e) && this._roadEndpointClear(p, ed))
+                  out.push({ type: 'build', kind, cell: e });
                 if (out.length > 200) break;
               }
             } else if (kind === 'settlement') {
@@ -903,7 +959,7 @@ export class Game {
                 const near = (s.vertexAdj[v] || []).some((u) =>
                   s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u))
                 );
-                if (here < 2 && !near && this._vertexHasRoad(p, v))
+                if (here === 0 && !near && this._vertexHasRoad(p, v)) // corners hold one building
                   out.push({ type: 'build', kind, cell: v });
               }
             } else if (kind === 'city') {

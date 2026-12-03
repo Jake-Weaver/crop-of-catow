@@ -226,7 +226,7 @@ test('3-player: placement then roll/build/trade deductions', () => {
       const near = (s.vertexAdj[w] || []).some(
         (x) => s.players.some((q) => q.settlements.includes(x) || q.cities.includes(x))
       );
-      return here < 2 && !near;
+      return here === 0 && !near; // corners hold one building at most
     });
   let settle = null;
   for (let i = 0; i < 24 && !settle; i++) {
@@ -333,6 +333,40 @@ test('checkWin fires at targetScore', () => {
   assert.strictEqual(s.winner, 'a');
 });
 
+// Anti-stall endgame: `stallTurns` consecutive turns with no build / dev-card
+// progress end the game (deadlock escape for walled-in boards). The highest
+// score wins; a tie keeps the game going. (mods.stallTurns: 0 = off.)
+test('anti-stall endgame: N no-progress turns end the game, highest score wins', () => {
+  const g = new Game({
+    players: P3,
+    seed: 9,
+    archetype: 'standard',
+    mods: { stallTurns: 3 },
+  }).start();
+  const s = g.state;
+  drivePlacement(g);
+  // 3 straight roll+pass turns with no build/dev progress.
+  for (let i = 0; i < 3; i++) {
+    g.applyAction({ type: 'roll' });
+    g.applyAction({ type: 'pass' });
+  }
+  assert.strictEqual(s.stall, 3, 'stall counter tracks no-progress turns');
+  assert.strictEqual(s.winner, null, 'scores tie (each player 1 settlement) -> keep playing');
+  // A progress turn resets the counter (a build/devCard action sets this).
+  s.turnProgress = true;
+  g.applyAction({ type: 'roll' });
+  g.applyAction({ type: 'pass' });
+  assert.strictEqual(s.stall, 0, 'progress resets the stall counter');
+  // Give a a lead, then let 3 more no-progress passes trip the limit.
+  s.players[0].cities.push(s.vertices[0].id); // +2 VP -> a leads 3 vs 1
+  for (let i = 0; i < 3; i++) {
+    g.applyAction({ type: 'roll' });
+    g.applyAction({ type: 'pass' });
+  }
+  assert.strictEqual(s.winner, 'a', 'highest score wins the stalled game');
+  assert.strictEqual(s.stats.standings[0].id, 'a', 'standings still recorded');
+});
+
 // 7. Full bot-vs-bot game terminates with a winner. (Stage 2 replaces this
 // driver with the real bot personalities; here we just need to prove the
 // engine loop + checkWin finish a real game. The seed is fixed so the result
@@ -406,80 +440,210 @@ test('opening placement: settlement rules', () => {
   assert.strictEqual(near.length, 0, 'all corners adjacent to v are closed');
   const b = s.players[1].id;
   const c = s.players[2].id;
-  // A corner holds up to TWO settlements: b (next in turn order) may share v,
-  // but once it is full the third player is rejected.
-  assert.strictEqual(g._placementSettlementLegal(v), true, 'a corner admits a second occupant');
-  g.applyAction({ type: 'placeSettlement', cell: v }); // b shares the corner
-  assert.throws(() => g.placeSettlement('c', v), /illegal settlement spot/);
-  // c places somewhere else; on a's SECOND settlement turn, a's own corner
-  // is still closed to a.
+  // A corner holds at most ONE building: b (next in turn order) may NOT
+  // share v (with the road rule a shared corner would be road-dead).
+  assert.strictEqual(g._placementSettlementLegal(v), false, 'a corner takes no second building');
+  assert.throws(() => g.placeSettlement('b', v), /illegal settlement spot/);
+  g.applyAction({ type: 'placeSettlement', cell: g.legalActions(b).filter((x) => x.type === 'placeSettlement' && x.ok)[0].cell });
+  // c places somewhere else; the draft order is settle -> road, so next up
+  // is the round-1 road round; only THEN comes a's SECOND settlement turn,
+  // where a's own corner is still closed to a.
   g.applyAction({ type: 'placeSettlement', cell: g.legalActions(c).filter((x) => x.ok)[0].cell });
+  for (const pid of ['a', b, c]) {
+    g.applyAction(g.legalActions(pid).filter((x) => x.type === 'placeRoad' && x.ok)[0]);
+  }
   assert.strictEqual(s.turn, 0, 'a\'s second settlement placement');
+  assert.strictEqual(s.placement.piece, 'settlement');
   assert.throws(() => g.placeSettlement('a', v), /your building/);
 });
 
-// 10. Opening placement: the draft road rule — road #1 (road round 1) must
-// touch the placer's SECOND (most recently placed) settlement, road #2 (round
-// 2) the FIRST, so a player can never put both roads on the same settlement.
-test('opening placement: draft road rules (road #1 -> second, road #2 -> first)', () => {
+// 10. Opening placement: the draft road rule — each road is placed
+// IMMEDIATELY after the settlement it goes on (settle, road, settle, road),
+// so a round-r road must touch the settlement placed in round r (the most
+// recent one); a player can never put both roads on the same settlement.
+test('opening placement: draft road rules (each road follows its settlement)', () => {
   const g = new Game({ players: P3, seed: 42 }).start();
   const s = g.state;
-  drivePlacement(g, 'road'); // all 4 settlements placed; roads begin with a
+  drivePlacement(g, 'road'); // round-1 settlements placed; roads begin with a
   assert.strictEqual(s.placement.piece, 'road');
   assert.strictEqual(s.placement.round, 1);
   assert.strictEqual(s.turn, 0);
   const a = s.players[0];
-  const second = a.settlements[a.settlements.length - 1];
+  assert.strictEqual(a.settlements.length, 1, 'road round 1 follows settlement round 1');
   const first = a.settlements[0];
-  // Round 1: every legal candidate touches a's SECOND settlement only.
+  // Round 1: every legal candidate touches a's settlement (the one just placed).
   const mine = g.legalActions('a').filter((x) => x.type === 'placeRoad');
   assert.ok(mine.length, 'a has legal opening roads');
   for (const x of mine) {
     const ed = s.edges[x.cell];
-    assert.ok(ed.a === second || ed.b === second, 'road #1 touches the second settlement only');
+    assert.ok(ed.a === first || ed.b === first, 'road #1 touches the settlement just placed');
   }
-  // An edge on the FIRST settlement is NOT a round-1 candidate, and forcing
-  // it throws the draft rule.
-  let eOnFirst = null;
+  // An edge on ANOTHER player's settlement is NOT a candidate.
+  const b = s.players[1].id;
+  const bSettle = s.players[1].settlements[0];
+  let eOnOther = null;
   for (let e = 0; e < s.edges.length; e++) {
     const ed = s.edges[e];
-    if ((ed.a === first || ed.b === first) && !s.players.some((q) => q.roads.includes(e))) {
-      eOnFirst = e;
+    if (
+      (ed.a === bSettle || ed.b === bSettle) &&
+      !s.players.some((q) => q.roads.includes(e)) &&
+      !a.settlements.includes(ed.a) && !a.settlements.includes(ed.b)
+    ) {
+      eOnOther = e;
       break;
     }
   }
-  assert.ok(eOnFirst != null, 'a free edge exists on the first settlement');
-  assert.ok(
-    !mine.some((x) => x.cell === eOnFirst),
-    'an edge on the first settlement is not a round-1 candidate'
-  );
-  assert.throws(() => g.placeRoad('a', eOnFirst), /draft rule/);
+  if (eOnOther != null)
+    assert.ok(
+      !mine.some((x) => x.cell === eOnOther),
+      'an edge on another player\'s settlement is not a candidate'
+    );
   // Place road #1: the edge is now occupied — no other player may take it.
   const e = mine[0].cell;
   g.applyAction({ type: 'placeRoad', cell: e });
   assert.deepStrictEqual(a.roads, [e], 'a placed road #1');
-  const b = s.players[1].id;
   assert.ok(
     !g.legalActions(b).some((x) => x.type === 'placeRoad' && x.cell === e),
     'b cannot take an occupied edge (it is not a candidate)'
   );
-  // b and c finish round 1; back to a for round 2: candidates touch the
-  // FIRST settlement only (the other road never lands on the second).
+  // b and c finish road round 1, then everyone places their SECOND
+  // settlement; back to a for road round 2: candidates touch a's SECOND
+  // (just placed) settlement only — never the first.
   for (const pid of [b, s.players[2].id]) {
     const act = g.legalActions(pid).filter((x) => x.type === 'placeRoad')[0];
     assert.ok(act, pid + ' has a legal opening road');
     g.applyAction(act);
   }
-  assert.strictEqual(s.turn, 0, 'back to a (round 2)');
+  for (const pid of ['a', b, s.players[2].id]) {
+    const act = g.legalActions(pid).filter((x) => x.type === 'placeSettlement')[0];
+    assert.ok(act, pid + ' has a legal second settlement');
+    g.applyAction(act);
+  }
+  assert.strictEqual(s.turn, 0, 'back to a (road round 2)');
+  assert.strictEqual(s.placement.piece, 'road');
   assert.strictEqual(s.placement.round, 2);
+  const second = a.settlements[1];
   const mine2 = g.legalActions('a').filter((x) => x.type === 'placeRoad');
   assert.ok(mine2.length, 'a has legal round-2 roads');
   for (const x of mine2) {
     const ed = s.edges[x.cell];
-    assert.ok(ed.a === first || ed.b === first, 'road #2 touches the first settlement only');
+    assert.ok(ed.a === second || ed.b === second, 'road #2 touches the second settlement only');
   }
+  // A round-2 road on the FIRST settlement is rejected by the draft rule.
+  let eOnFirst = null;
+  for (let ee = 0; ee < s.edges.length; ee++) {
+    const ed = s.edges[ee];
+    if (
+      (ed.a === first || ed.b === first) &&
+      !s.players.some((q) => q.roads.includes(ee)) &&
+      !a.settlements.includes(ed.a) && !a.settlements.includes(ed.b)
+    ) {
+      eOnFirst = ee;
+      break;
+    }
+  }
+  if (eOnFirst != null)
+    assert.throws(() => g.placeRoad('a', eOnFirst), /draft rule/);
   assert.throws(() => g.placeRoad('a', e), /already own that edge/);
 });
+
+// Roads can never sit on another player's building (the bug where bots left
+// roads ending on an opponent's settlement). A real game can't reach that
+// state — corners hold one building at most and settlements sit two roads
+// apart — so the test manufactures it by pushing an opponent's settlement
+// next to the edge, then checks the engine's hard invariant holds in every
+// phase.
+test('roads can never sit on another player\'s settlement/city', () => {
+  // Post-draft: build + roadBuilder + legalActions all reject it.
+  const g = new Game({ players: P3, seed: 42 }).start();
+  const s = g.state;
+  drivePlacement(g);
+  g.applyAction({ type: 'roll' });
+  if (s.robberPending) g.applyAction({ type: 'moveRobber', hex: s.robberHex });
+  const a = s.players[0], b = s.players[1];
+  let e = -1, X = -1;
+  for (let i = 0; i < s.edges.length; i++) {
+    const ed = s.edges[i];
+    if (s.players.some((q) => q.roads.includes(i))) continue;
+    const own = a.settlements.includes(ed.a) ? ed.a : a.settlements.includes(ed.b) ? ed.b : null;
+    if (own == null) continue;
+    const other = own === ed.a ? ed.b : ed.a;
+    if (s.players.some((q) => q.settlements.includes(other) || q.cities.includes(other)))
+      continue;
+    e = i; X = other;
+    break;
+  }
+  assert.ok(e >= 0, 'a free edge touches a\'s settlement and a free corner');
+  b.settlements.push(X); // the buggy state: an opponent's building on the corner
+  a.resources = { ORE: 1, WOOD: 1 };
+  assert.ok(
+    !g.legalActions('a').some((x) => x.type === 'build' && x.kind === 'road' && x.cell === e),
+    'legalActions omits the blocked edge'
+  );
+  assert.throws(
+    () => g.applyAction({ type: 'build', kind: 'road', cell: e }),
+    /cannot sit on another player/,
+    'post-draft road build is rejected'
+  );
+  a.devCards = ['roadBuilder'];
+  assert.throws(
+    () => g.playDevCard('a', 'roadBuilder', { cell: e }),
+    /illegal edge/,
+    'the road-builder card is rejected on the blocked edge'
+  );
+  // ...and a settlement cannot take the corner either (one building per corner).
+  a.resources = { SHEEP: 1, ORE: 1, WOOD: 1, PEANUTS: 1 }; // full settlement cost
+  assert.throws(
+    () => g.applyAction({ type: 'build', kind: 'settlement', cell: X }),
+    /already has a building/,
+    'a corner with an existing building takes no more'
+  );
+
+  // Draft: placeRoad + legalActions reject it; a second building on an
+  // occupied corner is rejected by settlement placement (a shared corner
+  // would be road-dead under the road rule and could deadlock a draft road).
+  const g2 = new Game({ players: P3, seed: 42 }).start();
+  const s2 = g2.state;
+  const aSettle = a2settle(g2); // a placed; now b's turn
+  assert.throws(
+    () => g2.placeSettlement('b', aSettle),
+    /illegal settlement spot/,
+    'no second building on an occupied corner'
+  );
+  drivePlacement(g2, 'road'); // road round 1 begins with a
+  const a2 = s2.players[0], b2 = s2.players[1];
+  const V = a2.settlements[0];
+  let e2 = -1, X2 = -1;
+  for (let i = 0; i < s2.edges.length; i++) {
+    const ed = s2.edges[i];
+    if (ed.a !== V && ed.b !== V) continue;
+    if (s2.players.some((q) => q.roads.includes(i))) continue;
+    const other = ed.a === V ? ed.b : ed.a;
+    if (s2.players.some((q) => q.settlements.includes(other) || q.cities.includes(other)))
+      continue;
+    e2 = i; X2 = other;
+    break;
+  }
+  assert.ok(e2 >= 0, 'a free draft edge touches a\'s settlement and a free corner');
+  b2.settlements.push(X2);
+  assert.ok(
+    !g2.legalActions('a').some((x) => x.type === 'placeRoad' && x.cell === e2),
+    'draft legalActions omits the blocked edge'
+  );
+  assert.throws(
+    () => g2.placeRoad('a', e2),
+    /draft rule/,
+    'the draft applier rejects the blocked edge'
+  );
+});
+function a2settle(g) {
+  // a places its first settlement (turn 0 of the fresh game) and returns the
+  // corner — captured before the draft drive so the "occupied corner" check
+  // below has a target.
+  const act = g.legalActions('a').filter((x) => x.type === 'placeSettlement')[0];
+  g.applyAction(act);
+  return g.state.players[0].settlements[0];
+}
 
 // 11. Opening placement: turn-order sequencing and phase end.
 test('opening placement: turn order + phase end', () => {
@@ -496,11 +660,11 @@ test('opening placement: turn order + phase end', () => {
     seen,
     [
       'a:settlement1', 'b:settlement1', 'c:settlement1',
-      'a:settlement2', 'b:settlement2', 'c:settlement2',
       'a:road1', 'b:road1', 'c:road1',
+      'a:settlement2', 'b:settlement2', 'c:settlement2',
       'a:road2', 'b:road2', 'c:road2',
     ],
-    'settlements then roads, same turn order every round'
+    'settle, road, settle, road — same turn order every round'
   );
   assert.strictEqual(s.turn, 0, 'normal turns begin with the first player');
   for (const p of s.players) {
@@ -586,7 +750,7 @@ test('post-draft settlement: own-road + distance rules, port corners buildable',
       const near = (s.vertexAdj[w] || []).some(
         (x) => s.players.some((q) => q.settlements.includes(x) || q.cities.includes(x))
       );
-      return here < 2 && !near;
+      return here === 0 && !near; // corners hold one building at most
     });
   let target = null;
   let builtOnPort = false;
@@ -642,7 +806,7 @@ test('post-draft settlement: own-road + distance rules, port corners buildable',
       s.players.reduce(
         (n, q) => n + (q.settlements.includes(x) ? 1 : 0) + (q.cities.includes(x) ? 1 : 0),
         0
-      ) < 2
+      ) === 0
   );
   assert.ok(u != null, 'v has an adjacent corner with room');
   assert.throws(
@@ -662,7 +826,7 @@ test('post-draft settlement: own-road + distance rules, port corners buildable',
       const near = (s.vertexAdj[w] || []).some(
         (x) => s.players.some((q) => q.settlements.includes(x) || q.cities.includes(x))
       );
-      return here < 2 && !near && !g._vertexHasRoad(a, w);
+      return here === 0 && !near && !g._vertexHasRoad(a, w);
     })
     .map((vt) => vt.id)[0];
   assert.ok(noRoad != null, 'a free, distant corner without an a road exists');

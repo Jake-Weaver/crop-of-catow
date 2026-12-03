@@ -35,12 +35,31 @@ No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic 
 - **Trading rule:** bank ratio = `mods.tradeRatio` (default **4**). A player's cost: 3:1 when they
   control a generic 3:1 port (a settlement/city on that port hex), 2:1 when they control a 2:1 port
   of the offered resource; otherwise the base ratio. Player-to-player trades are unaffected.
-- **Opening-draft road rules:** draft road #1 (road round 1) must be adjacent to the player's
-  SECOND (most recently placed) settlement; road #2 must be adjacent to the FIRST.
-  Enforced in `legalActions` + `placeRoad`; bots use `choosePlacement`.
+- **Opening-draft order:** the draft is settle→road→settle→road: placement round 1 = everyone's
+  settlement #1, round 2 = each road must touch the settlement JUST placed (road #1 → settlement #1,
+  road #2 → settlement #2), round 3 = settlement #2, round 4 = road #2. Enforced in `legalActions`
+  (`_placementRoadLegal`: `req = p.settlements[n-1]`) + `placeRoad`; bots use `choosePlacement`.
+- **One building per corner:** a vertex holds AT MOST ONE building of any player (no second
+  settlement/city on an occupied corner — draft or post-draft). This implements the distance rule
+  below completely: with one building per corner, no two settlements can be 0 roads apart, and a
+  shared corner would be "road-dead" (all 3 incident edges blocked by the road rule) and could
+  deadlock a draft road. Enforced by `here >= 1` in `_placementSettlementLegal` + `build()`.
+- **Road-ownership rule:** a road can NEVER have another player's settlement/city at either
+  endpoint — draft roads, post-draft road builds, and roadBuilder cards alike (engine helper
+  `_roadEndpointClear`; mirrored in `ui.js` `roadEndpointClear` for halos/clicks). This is what
+  stops a bot's draft road from extending onto an opponent's corner.
 - **Post-draft settlement rule:** a settlement built after the draft may only go on a vertex that
-  (1) is empty (max 2 settlements total), (2) has ≥1 of that player's roads on it, and
-  (3) is NOT edge-adjacent to any vertex holding a settlement/city. The draft phase keeps draft rules.
+  (1) is empty (one building per corner), (2) has ≥1 of that player's roads on it, and
+  (3) is NOT edge-adjacent to any vertex holding a settlement/city (two roads away minimum).
+  The draft phase keeps draft rules.
+- **Anti-stall endgame:** `state.stall` counts consecutive turns with no board progress (progress =
+  any `build`, any `playDevCard`; rolls, bank trades, player trades, passes and dev-card PURCHASES
+  do not count — a walled-in bot can oscillate buying forever). Settled at each turn start
+  (top of `rollDice`). At `mods.stallTurns || 12` no-progress turns, `checkWin()` ends the game:
+  the unique highest scorer wins (standings recorded as on a normal win); a tie keeps playing.
+  `mods.stallTurns: 0` turns the rule off. Companion fix in `bots.js`: a bot caps resource
+  transactions (buy+trade) at 5 per turn (`capTx`) so a walled-in bot passes and ends its turn
+  instead of spinning on buys forever.
 - **player:** `{ id, name, color, resources{}, settlements:Set, cities:Set, roads:Set, army, reserve[], score,
   devCards: [], vpCards: 0 }`
   - score = settlements(1) + cities(2) + hidden VP cards (`vpCards`); +2 for longest road (≥5) and +2 for
@@ -62,16 +81,20 @@ No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic 
   the broadcast copy to the OLDEST 100).
 - **actions:** `roll` | `moveRobber(hex)` | `build(kind, cell)` (settlement|city|road) | `trade {offer, demand}` | `buy {offer, demand}` (incl. the `DEV` demand above) | `playDevCard {card:'knight'|'roadBuilder'|'yearOfPlenty'|'vp', hex? | cell? | resource?}` | `pass`
   - **opening placement** (before normal turns): `placeSettlement(vertexId)` / `placeRoad(edgeIdx)` —
-    each player places 2 settlements, then 2 roads (in turn order; late joiners get a free 1+1).
-    Settlement legal = vertex <2 occupants, ≤2 hexes touched, not edge-adjacent to any settlement/city.
-    Road legal = unowned edge free-touching the placer's own settlement/city. Server-validated;
-    bots use the deterministic `choosePlacement`. Opening hand = the official 7-card
+    draft order settle→road→settle→road (settlement #1, road on it, settlement #2, road on it; in
+    turn order; late joiners get a free 1+1).
+    Settlement legal = EMPTY corner (one building per corner), ≤2 hexes touched, not
+    edge-adjacent to any settlement/city. Road legal = unowned edge free-touching the placer's own
+    settlement/city, touching the settlement just placed (draft order), and with NO opponent
+    settlement/city at either endpoint. Server-validated; bots use the deterministic
+    `choosePlacement`. Opening hand = the official 7-card
     (2 wood, 2 brick, 2 sheep, 1 peanut, 0 ore).
 - **state extras:** `state.placement` = `{piece:'settlement'|'road', round:1|2, step}` while the opening
   phase runs (null once normal turns begin; `state.turn` = the placement step index during it);
   `state.timers` = `{turn, placement}` (seconds); `state.paused` (re-joiners see it); `state.stats` =
   `{rolls:{sum:count}, resReceived:{playerId:{resource:total}}, rollHistory:[recent ≤10],
-  standings:null|[{rank,id,name,score}]}` (standings set on the winner, sorted desc).
+  standings:null|[{rank,id,name,score}]}` (standings set on the winner, sorted desc);
+  `state.stall` / `state.turnProgress` = the anti-stall counter (see Anti-stall endgame above).
 - **room:** `{ code, seed, map, mods, hostName, hostColor, bots, botDelayMs, turnLimit, placementLimit, players[], state, turn, winner }`
 - **mods:** `{ tradeRatio(4), extraPeanuts, robberLuck, startResources, targetScore(10) }` + named presets
   (the base 4:1 bank trade ratio is `tradeRatio`; port-gated 2:1/3:1 come from the ports on the board — see Trading rule).
@@ -110,6 +133,13 @@ No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic 
 - **Share-code gate:** `?c=<CODE>` (8-char codes). No/invalid code = lock screen. Codes live on the server per room.
 - **Commits:** GitHub **noreply** email, **NO Claude attribution** (Jake-Weaver repo).
 - **Never** reference *Peanuts*-comic IP.
+- **Board invariants (engine-validated, single gate `game.applyAction`):** one building per corner;
+  roads never end on an opponent's settlement/city (draft, build, roadBuilder); post-draft
+  settlements need a free corner + own road + two-roads-away; draft order settle→road→settle→road.
+  The UI (`ui.js`) mirrors every engine legality check for halos/clicks — keep them in sync.
+- **Anti-stall endgame:** 12 consecutive no-progress turns (`mods.stallTurns`, 0 = off) end the game
+  on the unique highest score — the game must always be terminable; bots cap buy/trade at 5/turn
+  (`capTx`) so a walled-in board still ends its turns.
 
 ## Status
 - [x] scaffold: repo dir, `.gitignore`, `README.md` (If it breaks), `STATE.md`
