@@ -8,6 +8,9 @@
 //        - winner fires {type:'end'} and stops the loop
 //   2. seat cap: addHuman returns h2, then null (room full)
 //   3. illegal / out-of-turn actions are rejected and send {type:'error'}
+//   4. turn/placement timers: a stalled human step auto-plays on expiry
+//   5. pause()/resume() freeze the clocks + bots, re-arm on resume
+//   6. abandon(): host-only end-everyone, {type:'abandon'} broadcast
 
 import assert from 'node:assert';
 
@@ -51,9 +54,10 @@ async function driveToCompletion(room, host) {
     const s = room.game.state;
     const cur = s.players[s.turn];
     if (cur.id === 'h1') {
-      // Human acts: prefer building (speeds the game up), else the first legal.
-      const acts = room.game.legalActions('h1');
-      assert.ok(acts.length > 0, 'h1 must always have a legal action on its turn');
+      // Human acts: during the opening placement phase only place* actions
+      // are offered (with `ok` flags); afterwards prefer building.
+      const acts = room.game.legalActions('h1').filter((a) => a.ok !== false);
+      assert.ok(acts.length > 0, 'h1 must always have a legal action on its step');
       const act =
         acts.find((a) => a.type === 'build' && a.kind === 'settlement') ||
         acts.find((a) => a.type === 'build') ||
@@ -64,6 +68,24 @@ async function driveToCompletion(room, host) {
       await sleep(5); // let the (1ms) bot timers fire
     }
   }
+}
+
+// Finish the opening placement phase: h1 acts on its own steps, the (1ms)
+// bot timers take care of the bot steps. Resolves once `state.placement` is
+// null (normal turns have begun with h1's turn first).
+async function drivePlacement(room) {
+  let guard = 0;
+  while (room.game.state.placement && guard++ < 200) {
+    const s = room.game.state;
+    if (s.players[s.turn].id === 'h1') {
+      const act = room.game.legalActions('h1').filter((a) => a.ok)[0];
+      assert.ok(act, 'h1 has a legal placement action');
+      assert.ok(room.handleAction('h1', act), 'h1 placement applies: ' + JSON.stringify(act));
+    } else {
+      await sleep(10); // let the (1ms) bot timers take their step
+    }
+  }
+  assert.ok(!room.game.state.placement, 'opening placement finished');
 }
 
 // ---- 1. drive a 1-human + 2-bot room to completion ---------------------------
@@ -123,12 +145,99 @@ async function driveToCompletion(room, host) {
 // ---- 3. illegal action on your own turn -> {type:'error'} to the socket -------
 {
   const { room, host } = makeRoom();
+  await drivePlacement(room); // rolls only exist once normal turns begin
   // h1's turn: roll is legal, rolling again is not.
   assert.equal(room.handleAction('h1', { type: 'roll' }), true, 'first roll applies');
   assert.equal(room.handleAction('h1', { type: 'roll' }), false, 'second roll is rejected');
   const errs = host.log.filter((m) => m.type === 'error');
   assert.ok(errs.length >= 1, 'the rejecting socket gets {type:error}');
   assert.match(errs[errs.length - 1].error, /already rolled/i);
+  room.destroy();
+}
+
+// ---- 4. a stalled human step auto-plays when the configured limit expires ------
+{
+  const room = new Room({
+    code: 'TIME1234',
+    seed: 11,
+    map: 'standard',
+    hostName: 'Host',
+    bots: [{ name: 'Bee', personality: 'balanced', level: 'easy' }],
+    botDelayMs: 1,
+    placementLimit: 1,
+    turnLimit: 1,
+  });
+  const host = new FakeSocket();
+  room.attach(host, 'Host');
+
+  // h1 never acts: every h1 placement step expires after 1s and auto-plays
+  // (bots take theirs in ~1ms), so the phase drains on its own.
+  const deadline = Date.now() + 15000;
+  while (room.game.state.placement && Date.now() < deadline) await sleep(50);
+  assert.equal(room.game.state.placement, null, 'placement phase auto-finished');
+  const h1 = room.game.state.players[0];
+  assert.equal(h1.settlements.length, 2, 'h1 got two auto-placed settlements');
+  assert.equal(h1.roads.length, 2, 'h1 got two auto-placed roads');
+  assert.ok(
+    host.log.some((m) => m.type === 'timer' && m.kind === 'placement' && Number.isFinite(m.until)),
+    'a placement countdown was broadcast with an until'
+  );
+
+  // Normal turns: h1's turn times out into the minimal safe auto-turn
+  // (roll + pass), the bot's 1ms turn follows, and the cycle comes back.
+  assert.equal(room.game.state.players[room.game.state.turn].id, 'h1', 'normal turns start on h1');
+  const before = room.game.state.turnCount;
+  await sleep(1300);
+  assert.ok(
+    room.game.state.turnCount > before,
+    "h1's timed-out turn was auto-played (turnCount advanced)"
+  );
+  assert.ok(
+    host.log.some((m) => m.type === 'timer' && m.kind === 'turn' && Number.isFinite(m.until)),
+    'a turn countdown was broadcast with an until'
+  );
+  // Bot steps are never timed: their steps broadcast a cleared timer.
+  assert.ok(
+    host.log.some((m) => m.type === 'timer' && m.until === null),
+    'a non-human step clears the visible countdown (until: null)'
+  );
+  room.destroy();
+}
+
+// ---- 5. pause() / resume() freeze the clocks + bots, re-arm on resume ---------
+{
+  const { room, host } = makeRoom();
+  room.pause();
+  assert.ok(room.paused && room.game.state.paused, 'flag set on the room AND the state');
+  assert.ok(host.log.some((m) => m.type === 'pause'), '{type:pause} broadcast');
+
+  // h1's own step still applies (pause freezes clocks + bots, not a human's
+  // move) — and the bot step it hands off to stays suspended.
+  const s = room.game.state;
+  const act = room.game.legalActions('h1').filter((a) => a.ok)[0];
+  assert.ok(room.handleAction('h1', act), 'h1 placement applies while paused');
+  assert.equal(s.players[s.turn].id, 'b1', 'step handed to the bot');
+  await sleep(50); // a 1ms bot timer would have fired long ago — it must not
+  assert.equal(s.players[s.turn].id, 'b1', 'the bot turn stayed suspended');
+
+  room.resume();
+  assert.ok(!room.paused && !s.paused, 'flags cleared');
+  assert.ok(host.log.some((m) => m.type === 'resume'), '{type:resume} broadcast');
+  const deadline = Date.now() + 5000;
+  while (s.players[s.turn].id === 'b1' && Date.now() < deadline) await sleep(5);
+  assert.notEqual(s.players[s.turn].id, 'b1', 'the suspended bot step resumed');
+  room.destroy();
+}
+
+// ---- 6. abandon(): host-only, ends the room for everyone -----------------------
+{
+  const { room, host } = makeRoom();
+  assert.equal(room.abandon('b1'), false, 'a non-host abandon is refused');
+  assert.ok(!room.over, 'the room keeps running');
+  assert.equal(room.abandon('h1'), true, 'the host can abandon');
+  assert.ok(room.over, 'the room stopped');
+  assert.ok(host.log.some((m) => m.type === 'abandon'), '{type:abandon} broadcast');
+  assert.equal(room.abandon('h1'), false, 'abandon is a no-op once over');
   room.destroy();
 }
 

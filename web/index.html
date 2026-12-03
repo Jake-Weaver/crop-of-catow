@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Crop of Catow</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%A5%9C%3C/text%3E%3C/svg%3E">
+  <!-- original peanut favicon (inline SVG — the game's signature resource) -->
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3c4.5 0 7 2.9 7 6.2 0 2.5-1.9 4.3-4.6 5.1 2.7 1 4.6 3 4.6 5.7 0 3.8-3.1 6.5-7 6.5s-7-2.7-7-6.5c0-2.7 1.9-4.7 4.6-5.7C11 13.5 9 11.7 9 9.2 9 5.9 11.5 3 16 3z' fill='%23e8b04f' stroke='%239c6b21' stroke-width='1.6'/%3E%3Cellipse cx='12.6' cy='19.6' rx='2.3' ry='2.8' fill='%23f6d9a0'/%3E%3Cellipse cx='19.4' cy='10.4' rx='2.1' ry='2.6' fill='%23f6d9a0'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -53,6 +54,8 @@
       <div class="game-grid">
         <div class="board-wrap card">
           <div id="turn-banner" class="turn-banner"></div>
+          <div id="timer" class="turn-timer" hidden></div>
+          <div id="pause-banner" class="pause-banner" hidden>Paused — timers and bots are frozen</div>
           <div id="board" class="board"></div>
           <div id="dice" class="dice"></div>
           <div id="game-mods" class="mod-note"></div>
@@ -66,6 +69,14 @@
               <div id="ab-trade" class="ab-sub" hidden></div>
             </div>
           </div>
+          <div class="card game-controls">
+            <div id="game-controls">
+              <button id="pause-btn" class="btn" type="button">⏸ Pause</button>
+              <button id="end-btn" class="btn btn-danger" type="button">End game</button>
+            </div>
+            <p class="mod-note">Pause freezes the clocks and the bots. End takes
+              everyone back to the lobby.</p>
+          </div>
         </aside>
       </div>
     </section>
@@ -73,13 +84,14 @@
     <!-- ============ win ============ -->
     <section id="win" class="screen" hidden>
       <div class="card win-card">
-        <div class="win-trophy">🏆</div>
-        <h1><span id="win-name">—</span> wins!</h1>
-        <p class="mod-note">Crop of Catow is decided at the target score — first to 10 (unless the mods say otherwise).</p>
+        <div class="win-trophy" id="win-trophy">🏆</div>
+        <h1 id="win-title"><span id="win-name">—</span><span id="win-suffix"> wins!</span></h1>
+        <p class="mod-note" id="win-note">Crop of Catow is decided at the target score — first to 10 (unless the mods say otherwise).</p>
         <div id="win-scores"></div>
+        <div id="win-stats" hidden></div>
         <div class="win-actions">
           <button id="play-again" class="btn btn-primary">Play again (same board)</button>
-          <button id="to-setup" class="btn">Change setup</button>
+          <button id="to-setup" class="btn">Back to lobby</button>
         </div>
       </div>
     </section>

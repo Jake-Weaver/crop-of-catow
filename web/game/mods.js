@@ -8,14 +8,37 @@
 //   robberLuck    (0)      0..1 chance that rolling a NON-7 still triggers a robber
 //                          steal. 0 = classic (robber only on a 7).
 //   startResources ({...}) the free starting hand each player receives.
+//                          Default is the official 7-card start (2 wood, 2 brick,
+//                          2 sheep, 1 grain/peanut, no ore); mods can change it.
 //   targetScore   (10)     points needed to win.
 export const DEFAULT_MODS = {
   tradeRatio: 2,
   extraPeanuts: false,
   robberLuck: 0,
-  startResources: { SHEEP: 1, BRICK: 1, WOOD: 1, PEANUTS: 1, ORE: 1 },
+  startResources: { SHEEP: 2, BRICK: 2, WOOD: 2, PEANUTS: 1, ORE: 0 },
   targetScore: 10,
 };
+
+// Turn / placement timers (seconds, 0 = off, max 600).
+//   turn      — countdown on a HUMAN's normal turn (expiry auto-plays a
+//               minimal safe turn: roll, move the robber if a 7, then pass).
+//   placement — countdown on a HUMAN's opening placement step (expiry
+//               auto-places the best legal option). Bots never time out.
+export const DEFAULT_TIMERS = { turn: 0, placement: 120 };
+export const MAX_TIMER_SECONDS = 600;
+
+// Clamp a partial timer config onto the defaults (integers, 0..600).
+export function clampTimers(timers = {}) {
+  const pick = (v, def) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return def;
+    return Math.round(Math.min(MAX_TIMER_SECONDS, Math.max(0, n)));
+  };
+  return {
+    turn: pick(timers.turn, DEFAULT_TIMERS.turn),
+    placement: pick(timers.placement, DEFAULT_TIMERS.placement),
+  };
+}
 
 // Named presets. Each is a full mod object (spread over DEFAULT_MODS).
 export const PRESETS = {

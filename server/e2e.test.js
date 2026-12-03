@@ -129,6 +129,9 @@ async function awaitMsg(cl, pred, timeoutMs = 15000) {
 
 // ---- 1. host creates a 2-bot room ----------------------------------------------
 const a = open(); // host
+// placementLimit: 1 — stalled HUMAN placement steps auto-play after 1s, so
+// the opening phase drains without client placement actions; normal turns
+// are untimed (turn: 0 = off) and are driven by real client actions.
 a.send({
   type: 'create',
   seed: 11,
@@ -139,6 +142,7 @@ a.send({
     { name: 'Bee', personality: 'balanced', level: 'easy' },
     { name: 'Pip', personality: 'aggressive', level: 'hard' },
   ],
+  placementLimit: 1,
 });
 const roomA = await a.next();
 assert.equal(roomA.type, 'room', 'host gets {type:room}');
@@ -180,17 +184,26 @@ assert.equal(joinState.state.turn, 0, 'the game is waiting on the host\'s fresh 
 // `fresh` = the state message confirming it is our turn (the previous
 // player's pass broadcast, or the join broadcast for the host's first turn).
 async function humanTurn(cl, idx, fresh) {
+  // `!m.state.placement` skips stale placement-era states still queued from
+  // before the phase drained: during placement `state.turn` is the placement
+  // STEP index, so a queued placement state can masquerade as "our turn".
   const st =
     fresh ||
     (await awaitMsg(
       cl,
-      (m) => m.type === 'state' && m.state.turn === idx && !m.state.rolled && !m.state.winner
+      (m) =>
+        m.type === 'state' &&
+        !m.state.placement &&
+        m.state.turn === idx &&
+        !m.state.rolled &&
+        !m.state.winner
     ));
   assert.equal(st.state.turn, idx, 'it is our turn');
   cl.send({ type: 'action', action: { type: 'roll' } });
   let s = await awaitMsg(
     cl,
-    (m) => m.type === 'state' && m.state.turn === idx && m.state.rolled && !m.state.winner
+    (m) =>
+      m.type === 'state' && !m.state.placement && m.state.turn === idx && m.state.rolled && !m.state.winner
   );
   assert.ok(Array.isArray(s.state.lastRoll), 'the roll was applied');
   if (s.state.robberPending) {
@@ -210,21 +223,45 @@ async function humanTurn(cl, idx, fresh) {
     cl.send({ type: 'action', action: { type: 'moveRobber', hex: s.state.robberHex } });
     s = await awaitMsg(
       cl,
-      (m) => m.type === 'state' && m.state.turn === idx && m.state.rolled && !m.state.robberPending && !m.state.winner
+      (m) =>
+        m.type === 'state' &&
+        !m.state.placement &&
+        m.state.turn === idx &&
+        m.state.rolled &&
+        !m.state.robberPending &&
+        !m.state.winner
     );
   }
   cl.send({ type: 'action', action: { type: 'pass' } });
   // The turn advanced (this state also carries a winner if this pass won).
-  return awaitMsg(cl, (m) => m.type === 'state' && !m.state.rolled);
+  return awaitMsg(cl, (m) => m.type === 'state' && !m.state.placement && !m.state.rolled);
+}
+
+// The opening placement phase drains on its own (placementLimit: 1 auto-plays
+// each stalled human step after 1s; the bots take theirs on the 5ms cadence).
+// Rolls only exist once `state.placement` is null.
+let firstHostTurn;
+{
+  let placed;
+  for (;;) {
+    placed = await a.next(30000);
+    if (placed.type === 'end') throw new Error('the game ended before placement finished');
+    if (placed.type === 'state' && placed.state.placement === null) break;
+  }
+  firstHostTurn = placed;
+  assert.equal(
+    placed.state.players.find((p) => p.id === 'h1').settlements.length,
+    2,
+    'h1 auto-placed two settlements'
+  );
 }
 
 let friend = b;
-let firstHost = true;
 let reconnected = false;
 while (!ctx.winner) {
   try {
-    await humanTurn(a, 0, firstHost ? joinState : undefined);
-    firstHost = false;
+    await humanTurn(a, 0, firstHostTurn);
+    firstHostTurn = null; // only the first turn gets the pre-captured state
   } catch (e) {
     if (e instanceof Stop) break;
     throw e;
@@ -289,14 +326,24 @@ e2.send({
 const roomC = await e2.next();
 assert.equal(roomC.type, 'room');
 assert.equal(roomC.state.winner, null, 'no winner before the first action');
-e2.send({ type: 'action', action: { type: 'roll' } });
+// targetScore 1: the opening settlement is already worth 1 point, so the
+// host's FIRST placement step wins the game (rolls don't even start).
+// The first legal settlement cell is board-dependent — take it from the
+// room's own game (test-only access to the authoritative state).
+const quickGame = rooms.get(roomC.code).game;
+const firstSettle = quickGame.legalActions('h1').filter((a) => a.ok)[0];
+assert.ok(firstSettle, 'a legal opening settlement exists');
+e2.send({ type: 'action', action: firstSettle });
 // A plain loop here (not the Stop-based awaitMsg helper, which is only for
 // the section-3 drive loop where the main game's ctx.winner aborts waits).
 let endMsg;
 do {
   endMsg = await e2.next();
 } while (endMsg.type !== 'end');
-assert.ok(rooms.get(roomC.code).game.state.winner, 'the quick room ended on the roll');
+assert.ok(
+  rooms.get(roomC.code).game.state.winner,
+  'the quick room ended on the opening settlement'
+);
 const e2b = open();
 e2b.send({ type: 'join', code: roomC.code, name: 'Late' });
 const overMsg = await e2b.next();
@@ -338,6 +385,7 @@ h.send({
   mods: { tradeRatio: 'banana', targetScore: -5, robberLuck: 9, startResources: null },
   host: { name: 'Clampy', color: 7 },
   bots: [{ name: 'C1', personality: 'nope', level: 'ultra' }, null, 'junk'],
+  placementLimit: 1, // a VALID field rides through the clamped create
 });
 const roomD = await h.next();
 assert.equal(roomD.type, 'room', 'a malformed create is clamped, never a crash');
@@ -349,18 +397,43 @@ assert.equal(roomD.state.mods.robberLuck, 1, 'robberLuck clamped into [0,1]');
 assert.deepEqual(
   roomD.state.mods.startResources,
   DEFAULT_MODS.startResources,
-  'null startResources -> the default hand'
+  'null startResources -> the default 7-card hand'
 );
 assert.equal(roomD.state.players.length, 2, 'only the valid bot spec survives (null/junk dropped)');
+assert.deepEqual(
+  roomD.state.timers,
+  { turn: 0, placement: 1 },
+  'the valid placementLimit rides into the state (turn defaults off)'
+);
+
+// Let the opening placement drain (host steps auto-play after 1s with
+// placementLimit: 1; the bot's step is sped up so the section stays quick),
+// then an unknown action type reaches the engine.
+const roomD2 = rooms.get(roomD.code);
+roomD2.botDelayMs = 5;
+{
+  let placed;
+  for (;;) {
+    placed = await h.next(30000);
+    if (placed.type === 'end') throw new Error('room D ended before placement finished');
+    if (placed.type === 'state' && placed.state.placement === null) break;
+  }
+}
 
 // The engine's error for an unknown action surfaces as {type:'error'}, and
-// the room stays alive afterwards.
+// the room stays alive afterwards. ({type:'timer'} broadcasts can interleave
+// with the {type:'error'}/{type:'state'} replies, so wait for the type.)
+async function hNext(pred) {
+  for (;;) {
+    const m = await h.next();
+    if (pred(m)) return m;
+  }
+}
 h.send({ type: 'action', action: { type: 'nope' } });
-const engErr = await h.next();
-assert.equal(engErr.type, 'error');
+const engErr = await hNext((m) => m.type === 'error');
 assert.match(String(engErr.error), /unknown action type/, 'the engine\'s error surfaces verbatim');
 h.send({ type: 'action', action: { type: 'roll' } });
-assert.equal((await h.next()).type, 'state', 'a legal action still applies after errors');
+assert.equal((await hNext((m) => m.type === 'state')).type, 'state', 'a legal action still applies after errors');
 
 // ---- 7. /health after all of the above -------------------------------------------
 const health1 = await checkHealth();

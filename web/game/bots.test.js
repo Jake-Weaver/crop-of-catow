@@ -140,17 +140,20 @@ test('runBotTurn: 2-bot game to a winner', () => {
 // 6. Robber handling: a forced 7-roll is always resolved by moveRobber, and a
 // bot turn never throws when the robber is pending.
 test('robber pending -> moveRobber, then the turn continues', () => {
-  // Force a 7 on the bot's first roll: two dice values mapping to 3 and 4.
-  const rng = (function () {
-    let i = 0;
-    return () => (i++ < 2 ? [0.4, 0.55][i - 1] : 0.1);
-  })();
+  // Force a 7 on the first roll (dice 3 + 4) and a 7 on the first-roll re-roll
+  // (official rule: a 7 on the very first roll is re-rolled).
+  const seq = [0.4, 0.55, 0.4, 0.55];
+  let i = 0;
+  const rng = () => (i < seq.length ? seq[i++] : 0.1);
   const ps = players([
     { name: 'H', personality: 'balanced', level: 'hard' },
     { name: 'E', personality: 'balanced', level: 'hard' },
   ]);
   const g = new Game({ players: ps, seed: 1, rng }).start();
   const s = g.state;
+  // Finish the opening placement first (placement is rng-free); afterwards the
+  // bot's first turn action is the roll.
+  while (s.placement) g.applyAction(chooseBotAction(ps[s.turn].bot, g));
   const act = chooseBotAction(ps[0].bot, g);
   assert.deepStrictEqual(act, { type: 'roll' }, 'first action of a turn is roll');
   g.applyAction(act);

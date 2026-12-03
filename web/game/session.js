@@ -14,17 +14,31 @@
 //   session.send(action)   void              one engine action for YOUR turn
 //                                           ({type:'roll'} | {type:'moveRobber',hex} |
 //                                            {type:'build',kind,cell} | {type:'buy',offer,demand}
-//                                            | {type:'trade',with,offer,demand} | {type:'pass'});
+//                                            | {type:'trade',with,offer,demand} | {type:'pass'}
+//                                            | {type:'placeSettlement',cell}
+//                                            | {type:'placeRoad',cell});
 //                                            ignored if it's not your turn
 //   session.on(cb)         () -> unsub       subscribe to messages. `cb(msg)`
 //                                           receives exactly the shapes the WS
 //                                           protocol sends:
 //                                           { type:'state', state }  full engine state
 //                                           { type:'end' }          winner set
+//                                           { type:'timer', until, kind }  countdown for the
+//                                            active human step (until = epoch ms,
+//                                            null = no active timer; kind =
+//                                            'turn' | 'placement')
+//                                           { type:'pause' } | { type:'resume' } |
+//                                           { type:'abandon' }
+//   session.pause()        void              freeze timers + bot turns (host)
+//   session.resume()       void              unfreeze (host)
+//   session.abandon()      void              end for everyone; the UI then
+//                                           destroys the session / re-locks the gate
 //   session.destroy()      void              stop timers / sockets
 //
 // `config` (both implementations):
-//   { players: [{id,name,color}...], bots: [bot spec...], map, mods, seed }
+//   { players: [{id,name,color}...], bots: [bot spec...], map, mods, seed,
+//     timers: {turn, placement} }            (seconds, 0 = off, max 600; the
+//     engine clamps — a bad value can't break the game)
 //
 // Bot specs are the plain objects from `newBot()` in bots.js:
 //   { name, personality, level }
@@ -32,7 +46,7 @@
 // with chooseBotAction; a netSession sends them to the server instead.
 
 import { Game, BUILD_COSTS } from './engine.js';
-import { newBot, chooseBotAction } from './bots.js';
+import { newBot, chooseBotAction, choosePlacement } from './bots.js';
 
 // Bot pacing: a beat before a bot's first move, quicker moves after.
 const BOT_FIRST_DELAY = 1200;
@@ -44,6 +58,7 @@ export function localSession(config) {
     seed: config.seed ?? 0,
     archetype: config.map || 'standard',
     mods: config.mods, // the engine merges/clamps via getMods (safe on bad values)
+    timers: config.timers, // {turn, placement} seconds; the engine clamps them
     rng: undefined, // derived from seed inside the engine
     players: [
       ...(config.players || []).map((p, i) => ({
@@ -100,7 +115,100 @@ export function localSession(config) {
   };
 
   let destroyed = false;
-  let timer = null;
+  let timer = null; // bot-step timer
+  let countTimer = null; // turn/placement countdown
+  let count = null; // {until} epoch ms the countdown expires
+  let countRemain = null; // ms left, saved across pause/resume + within-step actions
+  let countKey = null; // the step the countdown is armed for
+  let paused = false;
+
+  // ---- turn / placement countdown (mirrors the server's semantics) ------------
+  function stepKey() {
+    const s = game.state;
+    if (s.placement) return `pl-${s.placement.piece}-${s.placement.round}-${s.placement.step}`;
+    return `t-${s.turnCount}`;
+  }
+
+  function clearCount() {
+    if (countTimer) {
+      clearTimeout(countTimer);
+      countTimer = null;
+    }
+    count = null;
+  }
+
+  // Arm (or clear-broadcast) the countdown for the current step. Bots are
+  // never timed (they run on their own cadence); a 0-limit config, a paused
+  // game or a finished game all broadcast `{type:'timer', until: null}`.
+  function armTimer() {
+    clearCount();
+    const s = game.state;
+    const cur = s.players[s.turn];
+    const t = s.timers || {};
+    const limit = s.placement ? t.placement : t.turn;
+    if (s.winner || paused || !limit || botIds.has(cur.id)) {
+      countKey = stepKey();
+      emit({ type: 'timer', until: null });
+      return;
+    }
+    const key = stepKey();
+    const remainMs = key === countKey ? (countRemain ?? limit * 1000) : limit * 1000;
+    countKey = key;
+    countRemain = remainMs;
+    const until = Date.now() + remainMs;
+    count = { until };
+    countTimer = setTimeout(autoPlay, Math.max(0, remainMs));
+    emit({ type: 'timer', until, kind: s.placement ? 'placement' : 'turn' });
+  }
+
+  // A stalled human step: auto-play the minimal safe move, then continue.
+  function autoPlay() {
+    countTimer = null;
+    count = null;
+    countRemain = null;
+    const s = game.state;
+    if (destroyed || paused || s.winner) return;
+    const cur = s.players[s.turn];
+    if (botIds.has(cur.id)) return; // bots run on their own cadence
+    try {
+      if (s.placement) {
+        const auto = choosePlacement(newBot(cur.name, 'balanced', 'medium'), game);
+        if (auto.type === 'placeSettlement' || auto.type === 'placeRoad') {
+          game.applyAction(auto);
+        } else {
+          const legal = game.legalActions(cur.id).filter((a) => a.ok);
+          if (!legal.length) throw new Error('no legal placement on timeout');
+          game.applyAction(legal[0]);
+        }
+      } else {
+        game.applyAction({ type: 'roll' });
+        if (game.state.robberPending) {
+          game.applyAction({ type: 'moveRobber', hex: autoRobberHex() });
+        }
+        game.applyAction({ type: 'pass' });
+      }
+    } catch (e) {
+      console.error('[catow] auto-play failed', e);
+      return;
+    }
+    emit({ type: 'state', state: game.state });
+    if (game.state.winner) emit({ type: 'end' });
+    else {
+      scheduleBotStep(true);
+      armTimer();
+    }
+  }
+
+  // A hex to park the robber on for a timed-out 7: keep the current hex if
+  // it has no buildings, else the first building-free hex (stable order).
+  function autoRobberHex() {
+    const s = game.state;
+    const empty = (hi) =>
+      !s.hexVertices[hi].some((v) => s.players.some((q) => q.settlements.includes(v) || q.cities.includes(v)));
+    if (empty(s.robberHex)) return s.robberHex;
+    for (let hi = 0; hi < s.hexes.length; hi++) if (empty(hi)) return hi;
+    return s.robberHex;
+  }
 
   // freshTurn: the bot's turn JUST started (give it a think) vs a follow-up
   // action within the same turn (quicker).
@@ -110,10 +218,16 @@ export function localSession(config) {
     if (s.winner) return;
     const cur = s.players[s.turn];
     if (!botIds.has(cur.id)) return; // not a bot's turn — wait for a human send
+    if (paused) return; // suspended; resume() re-schedules a pending bot turn
     const delay = freshTurn ? BOT_FIRST_DELAY : BOT_STEP_DELAY;
     timer = setTimeout(() => {
       timer = null;
       if (destroyed || game.state.winner) return;
+      if (paused) {
+        // Defensive (pause() already cleared us): pick the turn back up.
+        timer = setTimeout(() => scheduleBotStep(freshTurn), 500);
+        return;
+      }
       const bot = botByName.get(cur.id);
       if (!bot) return;
       let action;
@@ -127,21 +241,30 @@ export function localSession(config) {
         game.applyAction(action);
       } catch (e) {
         console.error('[catow] bot action rejected', e);
-        // Safety: a bot must never wedge the game — end its turn.
+        // Safety: a bot must never wedge the game — the safest legal move.
         try {
-          game.applyAction({ type: 'pass' });
+          if (game.state.placement) {
+            const legal = game.legalActions(cur.id).filter((a) => a.ok);
+            if (legal.length) game.applyAction(legal[0]);
+            else game.applyAction({ type: 'pass' });
+          } else {
+            game.applyAction({ type: 'pass' });
+          }
         } catch (e2) {
           console.error('[catow] bot pass rejected', e2);
         }
       }
       emit({ type: 'state', state: game.state });
       if (game.state.winner) emit({ type: 'end' });
-      else scheduleBotStep(false); // follow-up action in the same bot turn
+      else {
+        scheduleBotStep(false); // follow-up action in the same bot turn
+        armTimer();
+      }
     }, delay);
   }
 
   function send(action) {
-    if (destroyed || game.state.winner) return;
+    if (destroyed || paused || game.state.winner) return;
     const s = game.state;
     if (s.players[s.turn].id !== you) return; // only your own actions
     try {
@@ -153,21 +276,62 @@ export function localSession(config) {
     }
     emit({ type: 'state', state: game.state });
     if (game.state.winner) emit({ type: 'end' });
-    else scheduleBotStep(true); // the human's action may have handed the turn to a bot
+    else {
+      scheduleBotStep(true); // the human's action may have handed the turn to a bot
+      armTimer();
+    }
   }
 
   function on(cb) {
     listeners.add(cb);
     // A late subscriber gets the current state immediately (same as a WS
-    // reconnect: `{type:'join'}` answers with the full state).
+    // reconnect: `{type:'join'}` answers with the full state) — plus any
+    // live countdown, so a re-mounted UI keeps the clock.
     if (!destroyed) emit({ type: 'state', state: game.state });
+    if (count) emit({ type: 'timer', until: count.until, kind: game.state.placement ? 'placement' : 'turn' });
     if (game.state.winner) emit({ type: 'end' });
     return () => listeners.delete(cb);
+  }
+
+  // ---- pause / resume / abandon (mirrors the server's room methods) ----------
+  function pause() {
+    if (paused || destroyed || game.state.winner) return;
+    paused = true;
+    game.state.paused = true;
+    if (count) countRemain = Math.max(0, count.until - Date.now());
+    clearCount();
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    emit({ type: 'pause' });
+  }
+
+  function resume() {
+    if (!paused || destroyed || game.state.winner) return;
+    paused = false;
+    game.state.paused = false;
+    emit({ type: 'resume' });
+    armTimer(); // re-arm any remaining countdown
+    scheduleBotStep(true); // re-drive a suspended bot turn
+  }
+
+  function abandon() {
+    if (destroyed) return;
+    paused = false;
+    game.state.paused = false;
+    clearCount();
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    emit({ type: 'abandon' });
   }
 
   function destroy() {
     destroyed = true;
     if (timer) clearTimeout(timer);
+    clearCount();
     listeners.clear();
   }
 
@@ -176,15 +340,20 @@ export function localSession(config) {
     botIds,
     send,
     on,
+    pause,
+    resume,
+    abandon,
     destroy,
     // Stage-3 convenience (not part of the interface): the underlying Game,
     // so the UI can show the score breakdown without re-implementing scoring.
     game,
-    // Kick things off: first player is always a human (p1) — bots wait.
+    // Kick things off: the first player is always a human (p1) placing their
+    // first settlement — bots wait for their step.
   };
 
   game.start();
   emit({ type: 'state', state: game.state });
   scheduleBotStep(true);
+  armTimer();
   return session;
 }

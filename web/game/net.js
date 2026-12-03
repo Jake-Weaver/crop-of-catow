@@ -48,7 +48,9 @@ export function netSession(config = {}) {
     ws.onopen = () => {
       if (destroyed) return;
       // A join (code present) or a create (host). The host supplies
-      // bots/map/mods/seed; a friend supplies code + name only.
+      // bots/map/mods/seed/timers; a friend supplies code + name only.
+      // (Timers only matter for the host — the room's clock is fixed at
+      // create; the server clamps both values.)
       const msg = code
         ? { type: 'join', code, name }
         : {
@@ -62,6 +64,14 @@ export function netSession(config = {}) {
               personality: b.personality || 'balanced',
               level: b.level || 'medium',
             })),
+            turnLimit:
+              config.timers && Number.isFinite(Number(config.timers.turn))
+                ? Number(config.timers.turn)
+                : undefined,
+            placementLimit:
+              config.timers && Number.isFinite(Number(config.timers.placement))
+                ? Number(config.timers.placement)
+                : undefined,
           };
       ws.send(JSON.stringify(msg));
     };
@@ -105,6 +115,15 @@ export function netSession(config = {}) {
     } else if (msg.type === 'end') {
       over = true;
       emit({ type: 'end' });
+    } else if (msg.type === 'timer') {
+      // Countdown for the active HUMAN step (until = epoch ms, null = clear;
+      // kind = 'turn' | 'placement'). Pass through for the UI clock.
+      emit({ type: 'timer', until: msg.until ?? null, kind: msg.kind || null });
+    } else if (msg.type === 'pause' || msg.type === 'resume') {
+      emit({ type: msg.type });
+    } else if (msg.type === 'abandon') {
+      over = true;
+      emit({ type: 'abandon' });
     } else if (msg.type === 'error') {
       emit({ type: 'error', error: msg.error });
     }
@@ -167,6 +186,20 @@ export function netSession(config = {}) {
     send,
     on,
     destroy,
+    // Pause / resume / abandon: forwarded to the server, which enforces the
+    // host-only rule for pause+abandon and broadcasts the outcome to everyone.
+    pause() {
+      if (destroyed || !ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({ type: 'pause' }));
+    },
+    resume() {
+      if (destroyed || !ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({ type: 'resume' }));
+    },
+    abandon() {
+      if (destroyed || !ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({ type: 'abandon' }));
+    },
   };
 
   openSocket();

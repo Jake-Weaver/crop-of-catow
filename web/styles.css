@@ -232,7 +232,8 @@ html, body {
 
 /* ---- board SVG ------------------------------------------------------------------- */
 #board { width: 100%; display: flex; justify-content: center; }
-.catow-board { display: block; width: 100%; height: auto; max-width: 640px; font-family: inherit; }
+/* the board is pure vector — let it fill the table column (game-table scale) */
+.catow-board { display: block; width: 100%; height: auto; font-family: inherit; }
 .hex { stroke-linejoin: round; }
 .hex-robber { filter: brightness(0.92); }
 .hex-click { cursor: pointer; transition: filter 0.12s; }
@@ -428,7 +429,12 @@ body.rules-open { overflow: hidden; }
 @media (max-width: 940px) {
   .game-grid { grid-template-columns: 1fr; }
   .side { order: 2; }
-  .catow-board { max-width: 560px; }
+}
+
+/* big desktop: the board takes most of the table (capped so 4K stays sane) */
+@media (min-width: 1500px) {
+  #app { max-width: 1640px; }
+  .catow-board { max-width: 1200px; }
 }
 
 @media (max-width: 640px) {
@@ -479,4 +485,77 @@ body.rules-open { overflow: hidden; }
     animation: none !important;
   }
   .screen { animation: none; }
+}
+
+/* ---- turn timer / pause / game controls ------------------------------------------ */
+/* the countdown chip sits under the turn banner (board-wrap is a centered column) */
+.turn-timer {
+  align-self: flex-start; font-size: 13px; font-weight: 600;
+  font-variant-numeric: tabular-nums; padding: 4px 10px; margin-bottom: 10px;
+  background: #fff; border: 1px solid var(--line); border-radius: 999px;
+  color: var(--ink-soft);
+}
+.turn-timer.warn {
+  background: #fbeae6; border-color: #e0a294; color: var(--accent);
+  animation: timer-pulse 1s ease-in-out infinite;
+}
+@keyframes timer-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(181, 83, 60, 0.4); }
+  50% { box-shadow: 0 0 0 6px rgba(181, 83, 60, 0); }
+}
+.pause-banner {
+  width: 100%; text-align: center; font-size: 14px; font-weight: 600;
+  background: var(--ink); color: var(--cream); border-radius: 10px;
+  padding: 8px 12px; margin-bottom: 10px;
+}
+.game-controls #game-controls { display: flex; gap: 8px; margin-bottom: 8px; }
+.game-controls #game-controls .btn { flex: 1; }
+.btn-danger { background: #f6e0dc; border-color: #e0a294; color: var(--accent); font-weight: 600; }
+.btn-danger:hover:not(:disabled) { background: #f2cfca; }
+/* setup-screen timer limits (the "Turn timers" row in the mods card) */
+.timer-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  border: 1px dashed var(--line); border-radius: 10px; padding: 8px 10px; margin: 8px 0;
+}
+.timer-row .mod-note { flex: 1; min-width: 120px; }
+.timer-row label { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
+.timer-row input[type="number"] {
+  width: 64px; border: 1px solid var(--line); border-radius: 8px; padding: 5px; background: #fff;
+}
+@media (prefers-reduced-motion: reduce) {
+  .turn-timer.warn { animation: none !important; }
+}
+
+/* ---- post-game stats screen (podium + resource/roll tables) ------------------------ */
+.win-row.standings { border-left: 5px solid var(--line); }
+.win-row.standings.first { box-shadow: 0 0 0 2px var(--tan); background: #fdf6e7; }
+#win-stats { margin-top: 16px; }
+.stats-section { text-align: left; margin: 14px 0 0; }
+.stats-section h3 {
+  margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+  color: var(--ink-soft);
+}
+.stats-scroll { overflow-x: auto; }
+.stats-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.stats-table th, .stats-table td {
+  padding: 4px 6px; text-align: center; border-bottom: 1px solid var(--line);
+}
+.stats-table th { font-size: 11px; color: var(--ink-soft); }
+.stats-table th .res-icon { display: inline-block; vertical-align: middle; }
+.stats-table td:first-child, .stats-table th:first-child { text-align: left; }
+.stats-table td { font-variant-numeric: tabular-nums; }
+.stats-table tr.top-res td { background: #fdf6e7; }
+.stats-table tr.top-res td:first-child::after { content: ' 🏅'; }
+.roll-bars { display: flex; align-items: flex-end; gap: 4px; height: 64px; margin-top: 8px; }
+.roll-col {
+  flex: 1; display: flex; flex-direction: column; justify-content: flex-end;
+  align-items: center; height: 100%; min-width: 0;
+}
+.roll-bar { width: 100%; min-height: 4px; border-radius: 3px 3px 0 0; background: var(--tan); }
+.roll-bar.best { background: var(--accent); }
+.roll-num { font-size: 10px; color: var(--ink-soft); margin-top: 3px; }
+@media (max-width: 480px) {
+  .win-card { padding: 18px 14px; margin: 14px auto; }
+  .stats-table th, .stats-table td { padding: 3px 4px; font-size: 12px; }
+  .roll-bars { gap: 2px; height: 52px; }
 }

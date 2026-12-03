@@ -7,11 +7,14 @@
 // injected RNG; if none is given, one is derived from the seed).
 //
 // Public surface:
-//   new Game({ players, seed, archetype, mods, rng })
+//   new Game({ players, seed, archetype, mods, rng, timers })
 //     .start()            build board + opening, ready to play
-//     .applyAction(act)  dispatch roll | moveRobber | build | trade | buy | pass
+//     .applyAction(act)  dispatch placeSettlement | placeRoad | roll | moveRobber
+//                        | build | trade | buy | pass
 //     .rollDice()
 //     .moveRobber(hexIndex)
+//     .placeSettlement(playerId, vertexId)  opening placement (free)
+//     .placeRoad(playerId, edgeIndex)       opening placement (free)
 //     .build(playerId, kind, cell)   kind: settlement|city|road|knight
 //     .bankTrade(playerId, offer, demand)
 //     .playerTrade(p1, p2, offer, demand)
@@ -21,6 +24,12 @@
 //     .legalActions(playerId)        convenience for bots / UI (stage 2)
 //     .clone()
 //     .state              plain-JSON-serializable game state
+//
+// Opening placement: after .start(), players place 2 settlements each (turn
+// order) then 2 roads each (turn order) via placeSettlement / placeRoad.
+// state.placement = {piece:'settlement'|'road', round:1|2, step} | null.
+// state.stats tracks rolls, per-player resources received, and final
+// standings (set when a winner is found).
 //
 // All "cards" are resource strings from RESOURCES (+DESERT as a non-resource tile).
 
@@ -32,7 +41,7 @@ import {
   RESOURCES,
   DESERT,
 } from './maps.js';
-import { getMods } from './mods.js';
+import { getMods, clampTimers } from './mods.js';
 
 export const RES = RESOURCES;
 export const BUILD_COSTS = {
@@ -74,6 +83,7 @@ export class Game {
     this.archetype = cfg.archetype || 'standard';
     this.mods = getMods(cfg.mods);
     this.rng = cfg.rng || mulberry32(this.seed);
+    this.timers = clampTimers(cfg.timers); // {turn, placement} seconds (0 = off)
 
     const raw = cfg.players && cfg.players.length ? cfg.players : DEFAULT_PLAYERS;
     this.playerDefs = raw.map((p, i) => ({
@@ -110,6 +120,10 @@ export class Game {
       largestArmy: { player: null, size: 0 },
       winner: null,
       started: false,
+      placement: null, // {piece:'settlement'|'road', round:1|2, step} | null
+      stats: { rolls: {}, resReceived: {}, rollHistory: [], standings: null },
+      timers: this.timers, // {turn, placement} seconds (0 = off) — set by the host
+      paused: false, // transport-level flag (the server/session toggles it)
     };
   }
 
@@ -129,68 +143,112 @@ export class Game {
     s.hexVertices = s.hexes.map(() => []);
     for (const v of s.vertices) for (const h of v.hexes) s.hexVertices[h].push(v.id);
 
-    // Starting hand (deterministic — no random draw).
+    // Starting hand (deterministic — no random draw; tracked in stats).
     const startRes = { ...this.mods.startResources };
     if (this.mods.extraPeanuts) startRes.PEANUTS = (startRes.PEANUTS || 0) + 3;
+    s.stats = {
+      rolls: {},
+      resReceived: s.players.map((p) => p.id).reduce((o, id) => {
+        o[id] = {};
+        for (const k of RES) o[id][k] = 0;
+        return o;
+      }, {}),
+      rollHistory: [],
+      standings: null,
+    };
     for (const p of s.players) {
       p.resources = {};
-      for (const k of Object.keys(startRes)) p.resources[k] = startRes[k] || 0;
+      for (const k of Object.keys(startRes)) this._grant(p, k, startRes[k] || 0);
     }
 
-    this._placeOpening();
+    // Real opening placement: 2 settlements each (turn order), then 2 roads
+    // each (turn order). Players drive it with placeSettlement / placeRoad.
+    s.placement = { piece: 'settlement', round: 1, step: 0 };
     this._recomputeBonuses();
     s.started = true;
     return this;
   }
 
-  // Fixed legal opening: 1 settlement + 1 road per player on spread perimeter
-  // vertices (mutually non-adjacent). Free (no cost) so play can begin.
-  _placeOpening() {
+  // ---- opening placement -----------------------------------------------------
+  // Settlement legality: empty vertex, touching at most 2 hexes, not adjacent
+  // (via an edge) to any existing settlement/city of any player.
+  // Road legality: edge not yet taken by any road, adjacent to one of the
+  // placer's own settlements/cities (occupying an edge also forbids a second
+  // road of any player's on it).
+  _placementSettlementLegal(v) {
     const s = this.state;
+    if (!Number.isInteger(v) || v < 0 || v >= s.vertices.length) return false;
+    const here = s.players.reduce(
+      (n, q) => n + (q.settlements.includes(v) ? 1 : 0) + (q.cities.includes(v) ? 1 : 0),
+      0
+    );
+    if (here >= 2) return false;
+    if (s.vertices[v].hexes.length > 2) return false;
+    return !(s.vertexAdj[v] || []).some((u) =>
+      s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u))
+    );
+  }
+  _placementRoadLegal(p, e) {
+    const s = this.state;
+    if (!Number.isInteger(e) || e < 0 || e >= s.edges.length) return false;
+    if (s.players.some((q) => q.roads.includes(e))) return false;
+    const ed = s.edges[e];
+    return (
+      p.settlements.includes(ed.a) || p.cities.includes(ed.a) ||
+      p.settlements.includes(ed.b) || p.cities.includes(ed.b)
+    );
+  }
+  placeSettlement(playerId, cell) {
+    const s = this.state;
+    this._assertTurn(playerId);
+    if (!s.placement || s.placement.piece !== 'settlement')
+      throw new Error('opening settlement placement is not active');
+    const p = this._player(playerId);
+    if (p.settlements.includes(cell) || p.cities.includes(cell))
+      throw new Error('that corner already has your building');
+    if (!this._placementSettlementLegal(cell))
+      throw new Error('illegal settlement spot (occupied, interior, or too close)');
+    p.settlements.push(cell);
+    this._advancePlacement();
+    return p;
+  }
+  placeRoad(playerId, cell) {
+    const s = this.state;
+    this._assertTurn(playerId);
+    if (!s.placement || s.placement.piece !== 'road')
+      throw new Error('opening road placement is not active');
+    const p = this._player(playerId);
+    if (p.roads.includes(cell)) throw new Error('you already own that edge');
+    if (!this._placementRoadLegal(p, cell))
+      throw new Error('a road must free-touch one of your own settlements');
+    p.roads.push(cell);
+    this._advancePlacement();
+    return p;
+  }
+  _advancePlacement() {
+    const s = this.state;
+    const pl = s.placement;
+    if (!pl) return;
     const n = s.players.length;
-    // Perimeter vertices: touch <= 2 hexes. Stable sort by (y, x).
-    const perimeter = s.vertices
-      .map((v, i) => i)
-      .filter((i) => s.vertices[i].hexes.length <= 2)
-      .sort((a, b) => {
-        const va = s.vertices[a], vb = s.vertices[b];
-        return va.y - vb.y || va.x - vb.x;
-      });
-    const adj = s.vertexAdj;
-    const chosen = [];
-    const adjToChosen = (vid) => chosen.some((c) => (adj[c] || []).includes(vid));
-    for (const vid of perimeter) {
-      if (chosen.length >= n) break;
-      if (adjToChosen(vid)) continue;
-      chosen.push(vid);
+    pl.step += 1;
+    if (pl.step < n) {
+      s.turn = pl.step;
+      return;
     }
-    // Fallback (very unlikely): pull interior vertices, still non-adjacent.
-    if (chosen.length < n) {
-      for (let vid = 0; vid < s.vertices.length && chosen.length < n; vid++) {
-        if (chosen.includes(vid)) continue;
-        if (adjToChosen(vid)) continue;
-        chosen.push(vid);
+    // Round complete — same turn order in every round (Catow keeps the simple
+    // order; the official reversed round-2 order is a house-rule variant).
+    pl.step = 0;
+    s.turn = 0;
+    if (pl.piece === 'settlement') {
+      if (pl.round === 1) pl.round = 2;
+      else {
+        pl.piece = 'road';
+        pl.round = 1;
       }
-    }
-    const usedEdges = new Set();
-    for (let i = 0; i < n; i++) {
-      const p = s.players[i];
-      const v = chosen[i];
-      if (v == null) continue;
-      p.settlements.push(v);
-      // A road extending from the new settlement: first free incident edge.
-      let road = null;
-      for (const e of s.edges) {
-        if (usedEdges.has(s.edges.indexOf(e))) continue;
-        if (e.a === v || e.b === v) {
-          road = s.edges.indexOf(e);
-          break;
-        }
-      }
-      if (road != null) {
-        p.roads.push(road);
-        usedEdges.add(road);
-      }
+    } else if (pl.round === 1) pl.round = 2;
+    else {
+      s.placement = null; // all placed — normal turns begin with player 0
+      s.turn = 0;
     }
   }
 
@@ -215,7 +273,8 @@ export class Game {
   }
 
   // ---- actions ------------------------------------------------------------
-  // action: {type:'roll'} | {type:'moveRobber',hex} |
+  // action: {type:'placeSettlement',cell} | {type:'placeRoad',cell} |
+  //         {type:'roll'} | {type:'moveRobber',hex} |
   //         {type:'build',kind,cell,player?} | {type:'trade',with,offer,demand} |
   //         {type:'buy',offer,demand} | {type:'pass'}
   // Returns the (possibly winning) state.
@@ -223,7 +282,16 @@ export class Game {
     const s = this.state;
     if (s.winner) return s;
     const me = this._current();
+    const isPlacement = action.type === 'placeSettlement' || action.type === 'placeRoad';
+    if (s.placement && !isPlacement) throw new Error('opening placement must finish first');
+    if (!s.placement && isPlacement) throw new Error('opening placement is already over');
     switch (action.type) {
+      case 'placeSettlement':
+        this.placeSettlement(me.id, action.cell);
+        break;
+      case 'placeRoad':
+        this.placeRoad(me.id, action.cell);
+        break;
       case 'roll':
         this.rollDice(me.id);
         break;
@@ -255,10 +323,22 @@ export class Game {
     const s = this.state;
     if (playerId != null) this._assertTurn(playerId);
     if (s.rolled) throw new Error('already rolled this turn');
-    const a = 1 + Math.floor(this.rng() * 6);
-    const b = 1 + Math.floor(this.rng() * 6);
-    const roll = a + b;
+    let a = 1 + Math.floor(this.rng() * 6);
+    let b = 1 + Math.floor(this.rng() * 6);
+    let roll = a + b;
+    // First-roll-7 rule (official base): if the very first roll of the game
+    // is a 7, it is re-rolled; the re-roll decides (if that is a 7 too, the
+    // normal 7 path applies: move the robber, everyone discards to the cap).
+    if (roll === 7 && s.turnCount === 0) {
+      a = 1 + Math.floor(this.rng() * 6);
+      b = 1 + Math.floor(this.rng() * 6);
+      roll = a + b;
+    }
     s.lastRoll = [a, b];
+    // Stats: count the effective roll (the re-roll's value, if it happened).
+    s.stats.rolls[roll] = (s.stats.rolls[roll] || 0) + 1;
+    s.stats.rollHistory.push(roll);
+    if (s.stats.rollHistory.length > 10) s.stats.rollHistory.shift();
     s.rolled = true;
     if (roll === 7) {
       s.robberPending = true; // current player must move the robber
@@ -283,7 +363,7 @@ export class Game {
           let mult = 0;
           if (p.settlements.includes(v)) mult = 1;
           if (p.cities.includes(v)) mult = 2;
-          if (mult) p.resources[h.resource] = (p.resources[h.resource] || 0) + mult;
+          if (mult) this._grant(p, h.resource, mult);
         }
       }
     }
@@ -311,7 +391,7 @@ export class Game {
         const card = cards[Math.floor(this.rng() * cards.length)];
         victim.resources[card]--;
         const me = this._player(playerId);
-        me.resources[card] = (me.resources[card] || 0) + 1;
+        this._grant(me, card, 1);
         if (me.resources[card] > CAP) this._discardTo(me, CAP);
       }
     }
@@ -405,7 +485,7 @@ export class Game {
     if (!ok) throw new Error('invalid bank trade ratio');
     if (!hasAll(p.resources, { [A]: amt })) throw new Error('not enough resources');
     pay(p.resources, { [A]: amt });
-    gain(p.resources, { [B]: 1 });
+    this._grant(p, B, 1); // _grant both adds the card and records it in stats
     this._discardTo(p, CAP);
     return p;
   }
@@ -423,6 +503,8 @@ export class Game {
     gain(a.resources, demand);
     pay(b.resources, demand);
     gain(b.resources, offer);
+    for (const k of Object.keys(demand)) this._grant(a, k, demand[k] || 0);
+    for (const k of Object.keys(offer)) this._grant(b, k, offer[k] || 0);
     this._discardTo(a, CAP);
     this._discardTo(b, CAP);
     return [a, b];
@@ -535,6 +617,10 @@ export class Game {
     for (const p of s.players) {
       if (this.score(p.id) >= this.mods.targetScore) {
         s.winner = p.id;
+        // Final standings (all players, best first) — feeds the stats screen.
+        s.stats.standings = [...s.players]
+          .sort((x, y) => this.score(y.id) - this.score(x.id))
+          .map((q, i) => ({ rank: i + 1, id: q.id, name: q.name, score: this.score(q.id) }));
         return s.winner;
       }
     }
@@ -542,6 +628,14 @@ export class Game {
   }
 
   // ---- misc ----------------------------------------------------------------
+  // Grant `n` of `resource` to `p` and record it in state.stats.resReceived
+  // (total gained the whole game: opening hand, production, trades, steals).
+  _grant(p, resource, n = 1) {
+    if (!n) return;
+    p.resources[resource] = (p.resources[resource] || 0) + n;
+    const got = this.state.stats.resReceived[p.id];
+    if (got) got[resource] = (got[resource] || 0) + n;
+  }
   // Deterministic auto-discard down to `cap`, removing from the largest pile.
   _discardTo(p, cap) {
     while (countCards(p.resources) > cap) {
@@ -563,6 +657,23 @@ export class Game {
     const out = [];
     if (s.winner) return out;
     if (this._playerIndex(playerId) !== s.turn) return out;
+    // During opening placement the only legal actions are the placement ones
+    // (each candidate carries `ok` so callers can filter to the legal subset).
+    if (s.placement) {
+      const p = this._player(playerId);
+      if (s.placement.piece === 'settlement') {
+        for (let v = 0; v < s.vertices.length; v++) {
+          // ok mirrors placeSettlement exactly: the spot must be legal AND
+          // the player must not already have a building on this corner.
+          const own = p.settlements.includes(v) || p.cities.includes(v);
+          out.push({ type: 'placeSettlement', cell: v, ok: !own && this._placementSettlementLegal(v) });
+        }
+      } else {
+        for (let e = 0; e < s.edges.length; e++)
+          out.push({ type: 'placeRoad', cell: e, ok: this._placementRoadLegal(p, e) });
+      }
+      return out;
+    }
     if (!s.rolled) out.push({ type: 'roll' });
     if (s.rolled) {
       if (s.robberPending) out.push({ type: 'moveRobber', hex: s.robberHex });

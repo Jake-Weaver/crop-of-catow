@@ -7,7 +7,10 @@
 
 import { Game, BUILD_COSTS } from './engine.js';
 import { ARCHETYPES } from './maps.js';
-import { getMods, mergeMods, DEFAULT_MODS, PRESETS, listPresets } from './mods.js';
+import {
+  getMods, mergeMods, DEFAULT_MODS, PRESETS, listPresets,
+  DEFAULT_TIMERS, clampTimers,
+} from './mods.js';
 import { listPersonalities, PERSONALITIES, LEVELS } from './bots.js';
 import { localSession } from './session.js';
 import { netSession } from './net.js';
@@ -46,6 +49,7 @@ let config = {
   map: 'standard',
   mods: { ...DEFAULT_MODS, startResources: { ...DEFAULT_MODS.startResources } },
   seed: 1,
+  timers: { ...DEFAULT_TIMERS }, // {turn, placement} seconds, 0 = off
 };
 let session = null;
 let state = null;          // current engine state
@@ -56,10 +60,18 @@ let unsub = null;
 let netFallback = false;   // true when online play fell back to a local game
 let fallbackTimer = null;  // the ~5s "server didn't answer" watchdog
 let shareBuilt = false;    // the "share this link" box is in the DOM
+// Turn / placement countdown UI: an active deadline (epoch ms, or null) and
+// the 500ms tick that repaints #timer; the session auto-plays on expiry.
+let timerDeadline = null;
+let timerTick = null;
+let pausedUI = false;      // true while a {type:'pause'} is in effect
 // The code the gate last unlocked with (from ?c=, storage, or the paste
 // form). Online Start/Play-again joins with it; cleared after a game ends
 // so "play again" opens a fresh room.
 let gateCode = null;
+// How the game on the stats screen ended: 'winner' (natural end) or
+// 'abandon' (host ended it mid-game). Decides where "Back to lobby" goes.
+let endKind = null;
 
 // The gate can unlock in host mode (no share code). Map its sentinel to null so
 // netSession() creates a fresh room (we become the host) instead of joining.
@@ -82,6 +94,8 @@ const GATE_REASONS = {
   'no-such-room': "That code doesn't match any open game — check with your host.",
   'room-full': 'That game is full (4 players max).',
   'room-over': 'That game is already over.',
+  'not-host': 'Only the host can do that.',
+  abandon: 'The game was ended by the host.',
 };
 
 // ---- tiny DOM helpers ----------------------------------------------------------
@@ -120,6 +134,21 @@ function vertexFreeForSettlement(s, v) {
   if (vertexOccupants(s, v) >= 2) return false;
   const adj = s.vertexAdj[v] || [];
   return !adj.some((u) => s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u)));
+}
+// ---- opening-placement legality (mirrors the engine's checks, so the same
+// corners/edges glow for the human as are legal server-side) -------------------
+function placementSettlementLegal(s, v) {
+  if (!vertexFreeForSettlement(s, v)) return false;
+  // interior corners (3+ touching hexes) never get an opening settlement.
+  return s.vertices[v].hexes.length <= 2;
+}
+function placementRoadLegal(s, me, e) {
+  const ed = s.edges[e];
+  if (s.players.some((q) => q.roads.includes(e))) return false; // already owned
+  return (
+    me.settlements.includes(ed.a) || me.cities.includes(ed.a) ||
+    me.settlements.includes(ed.b) || me.cities.includes(ed.b)
+  );
 }
 function legalSpots(s, me) {
   const out = { vertices: new Set(), edges: new Set() };
@@ -274,6 +303,11 @@ function buildModPanel() {
           `<span title="${r.label}">${resourceIcon(r.key, 16)}<input id="m-start-${r.key}" type="number" min="0" max="7" value="${(m.startResources[r.key] || 0)}"></span>`
         ).join('')}
       </div>
+      <div class="timer-row">
+        <span class="mod-note">Turn timers (0 = off, max 600s)</span>
+        <label>Turn limit <input id="m-turnLimit" type="number" min="0" max="600" value="${config.timers.turn}"></label>
+        <label>Placement limit <input id="m-placementLimit" type="number" min="0" max="600" value="${config.timers.placement}"></label>
+      </div>
       <div class="seed-row">
         <label>Board seed <input id="m-seed" type="number" min="1" max="999999" value="${config.seed}"></label>
         <button id="m-reshuffle" class="btn">Reshuffle board</button>
@@ -296,6 +330,10 @@ function buildModPanel() {
       ),
     });
     config.mods = next;
+    config.timers = clampTimers({
+      turn: Number(box.querySelector('#m-turnLimit').value),
+      placement: Number(box.querySelector('#m-placementLimit').value),
+    });
     box.querySelector('#m-robberLuck-val').textContent = next.robberLuck;
     if (!silent) updatePreview();
   };
@@ -419,7 +457,10 @@ function startGame(sameSeed) {
   lastRollKey = '';
   shareBuilt = false;
   netFallback = false;
+  endKind = null;
   $('#game-mods').textContent = '';
+  const winStats = $('#win-stats');
+  if (winStats) { winStats.innerHTML = ''; winStats.hidden = true; }
 
   const players = config.players.map((p, i) => ({
     name: p.name || 'Player ' + (i + 1),
@@ -436,8 +477,15 @@ function startGame(sameSeed) {
   }));
   const seed = sameSeed ? config.seed : 1 + Math.floor(Math.random() * 999999);
 
+  // Reset the countdown + pause UI for the fresh game.
+  stopTimerTick();
+  timerDeadline = null;
+  updateTimerEl(null);
+  pausedUI = false;
+  $('#pause-banner').hidden = true;
+  setPauseBtnLabel();
   if (LOCAL_MODE) {
-    session = localSession({ players, bots, map: config.map, mods: config.mods, seed });
+    session = localSession({ players, bots, map: config.map, mods: config.mods, seed, timers: config.timers });
   } else {
     const name = (players[0].name || '').trim() || randomName();
     session = netSession({
@@ -448,6 +496,7 @@ function startGame(sameSeed) {
       map: config.map,
       mods: config.mods, // engine clamps via getMods — bad panel values can't crash
       seed,
+      timers: config.timers, // host: fixed at create; server clamps both values
     });
     // Resilience: if the server doesn't answer within ~5s, fall back to a
     // local game so the screen is never blank.
@@ -458,14 +507,16 @@ function startGame(sameSeed) {
       session.destroy();
       netFallback = true;
       toast('online unavailable — playing locally');
-      session = localSession({ players, bots, map: config.map, mods: config.mods, seed });
+      session = localSession({ players, bots, map: config.map, mods: config.mods, seed, timers: config.timers });
       unsub = session.on(onMessage);
+      updateGameControls();
     }, 5000);
   }
   // The first {type:'state'} message (localSession re-emits on subscribe;
   // netSession emits the room's state) drives everything — the UI never
   // touches the Game directly, so both sessions are interchangeable.
   unsub = session.on(onMessage);
+  updateGameControls();
   show('game');
 }
 
@@ -488,7 +539,47 @@ function onMessage(msg) {
     else setDice($('#dice'), state.lastRoll);
   } else if (msg.type === 'end') {
     gateCode = null; // this room is finished — "play again" opens a fresh one
+    endKind = 'winner';
+    stopTimerTick();
+    timerDeadline = null;
+    updateTimerEl(null);
+    pausedUI = false;
+    $('#pause-banner').hidden = true;
     renderWin();
+  } else if (msg.type === 'timer') {
+    // Countdown for the active human step (until = epoch ms, null = clear).
+    timerDeadline = msg.until || null;
+    if (timerDeadline) startTimerTick();
+    else {
+      stopTimerTick();
+      updateTimerEl(null);
+    }
+  } else if (msg.type === 'pause') {
+    pausedUI = true;
+    $('#pause-banner').hidden = false;
+    stopTimerTick();
+    updateTimerEl(null);
+    setPauseBtnLabel();
+  } else if (msg.type === 'resume') {
+    pausedUI = false;
+    $('#pause-banner').hidden = true;
+    setPauseBtnLabel();
+    // The next {type:'timer'} message re-arms the visible countdown.
+  } else if (msg.type === 'abandon') {
+    // The room is over for everyone. If a game was under way (state with
+    // stats exists), land on the stats screen first — its "Back to lobby"
+    // button then takes the same seam the old code took here (local: drop
+    // the session to setup; online: re-lock the gate).
+    stopTimerTick();
+    timerDeadline = null;
+    updateTimerEl(null);
+    gateCode = null;
+    pausedUI = false;
+    $('#pause-banner').hidden = true;
+    endKind = 'abandon';
+    if (state && state.stats) renderWin();
+    else backToLobby();
+    updateGameControls();
   } else if (msg.type === 'error') {
     // A join that the server refused: keep the gate up and say why.
     if (!LOCAL_MODE && !netFallback && GATE_REASONS[msg.error]) {
@@ -513,6 +604,16 @@ function renderGame() {
   const banner = $('#turn-banner');
   if (s.winner) {
     banner.innerHTML = 'Game over';
+  } else if (s.placement) {
+    // Opening placement: going around the table, 2 settlements each, then
+    // 2 roads each — free, in turn order.
+    const piece = s.placement.piece;
+    const target = piece === 'settlement' ? 'corner' : 'edge';
+    banner.innerHTML =
+      `<span class="turn-dot" style="background:${turn.color}"></span>` +
+      `<b>Opening placement</b> — ${mine ? 'your' : turn.name + "'s"} ${piece} ` +
+      `<span class="mod-note">(round ${s.placement.round}, free)</span>` +
+      (mine ? ' — click a glowing ' + target : '');
   } else if (mine) {
     banner.innerHTML =
       `<span class="turn-you"></span><b>YOUR TURN</b>` +
@@ -524,7 +625,20 @@ function renderGame() {
 
   // board highlights + clicks (only meaningful on your turn)
   const view = {};
-  if (mine && s.rolled && !s.robberPending && !s.winner) {
+  if (mine && s.placement && !s.winner) {
+    // Your placement step: glow the legal spots for the current piece.
+    const vSet = new Set(), eSet = new Set();
+    if (s.placement.piece === 'settlement') {
+      for (let v = 0; v < s.vertices.length; v++) if (placementSettlementLegal(s, v)) vSet.add(v);
+    } else {
+      for (let e = 0; e < s.edges.length; e++) if (placementRoadLegal(s, me, e)) eSet.add(e);
+    }
+    view.legalVertices = vSet;
+    view.legalEdges = eSet;
+    view.haloColor = me.color;
+    view.onVertex = (v) => onVertexClick(v);
+    view.onEdge = (e) => onEdgeClick(e);
+  } else if (mine && s.rolled && !s.robberPending && !s.winner) {
     const spots = legalSpots(s, me);
     const vSet = new Set(), eSet = new Set();
     if (mode === 'build' && buildKind === 'settlement') {
@@ -575,6 +689,11 @@ function renderGame() {
 function onVertexClick(v) {
   if (!isMyTurn()) return;
   const s = state, me = s.players.find((p) => p.id === session.you);
+  if (s.placement && s.placement.piece === 'settlement') {
+    if (!placementSettlementLegal(s, v)) return;
+    session.send({ type: 'placeSettlement', cell: v });
+    return;
+  }
   if (mode === 'build' && buildKind === 'settlement') {
     if (!vertexFreeForSettlement(s, v)) return;
     session.send({ type: 'build', kind: 'settlement', cell: v });
@@ -592,6 +711,11 @@ function onVertexClick(v) {
 function onEdgeClick(e) {
   if (!isMyTurn()) return;
   const s = state, me = s.players.find((p) => p.id === session.you);
+  if (s.placement && s.placement.piece === 'road') {
+    if (!placementRoadLegal(s, me, e)) return;
+    session.send({ type: 'placeRoad', cell: e });
+    return;
+  }
   if (mode !== 'build' || buildKind !== 'road') {
     if (!afford(me.resources, BUILD_COSTS.road)) return;
     if (me.roads.includes(e)) return;
@@ -629,6 +753,26 @@ function renderActions() {
     bar.append(b);
     return b;
   };
+
+  if (s.placement) {
+    // Opening placement: no rolling/building yet — a hint (yours) or a
+    // waiting line (someone else's step).
+    if (mine) {
+      bar.append(el(
+        'div',
+        'ab-wait',
+        s.placement.piece === 'settlement'
+          ? 'Opening placement — click a glowing corner to place your settlement (free).'
+          : 'Opening placement — click a glowing edge to place your road (free).'));
+    } else {
+      bar.append(el('div', 'ab-wait', meOf(s).name + ' is placing their ' + s.placement.piece + '…'));
+    }
+    renderBuyPanel();
+    renderTradePanel();
+    $('#ab-buy').hidden = true;
+    $('#ab-trade').hidden = true;
+    return;
+  }
 
   mk('🎲 Roll', canRoll, () => session.send({ type: 'roll' }));
 
@@ -785,8 +929,203 @@ function renderTradePanel() {
   });
 }
 
-// ---- win screen --------------------------------------------------------------------
+// ---- turn timer + pause / end controls -------------------------------------------------
+// The session (server or local) owns the clock; the UI only paints it. A
+// {type:'timer'} message carries the deadline; on expiry the session
+// auto-plays and a fresh state+timer pair arrives.
+function startTimerTick() {
+  if (timerTick) return;
+  const paint = () => {
+    if (!timerDeadline || pausedUI) return;
+    updateTimerEl(Math.max(0, timerDeadline - Date.now()));
+  };
+  paint();
+  timerTick = setInterval(paint, 500);
+}
+function stopTimerTick() {
+  if (timerTick) {
+    clearInterval(timerTick);
+    timerTick = null;
+  }
+}
+// remainingMs === null hides the clock; otherwise it shows seconds, with a
+// subtle warning style in the last ~15 seconds.
+function updateTimerEl(remainingMs) {
+  const t = $('#timer');
+  if (!t) return;
+  if (remainingMs == null) {
+    t.hidden = true;
+    t.classList.remove('warn');
+    t.textContent = '';
+    return;
+  }
+  t.hidden = false;
+  t.textContent = '⏱ ' + Math.ceil(remainingMs / 1000) + 's';
+  t.classList.toggle('warn', remainingMs <= 15000);
+}
+// Pause freezes timers + bots; Resume continues. End takes everyone to the
+// lobby (host-only online; locally "you" are the host).
+function setPauseBtnLabel() {
+  const b = $('#pause-btn');
+  if (!b) return;
+  b.textContent = pausedUI ? '▶ Resume' : '⏸ Pause';
+}
+function updateGameControls() {
+  const canControl = LOCAL_MODE || netFallback || (session && session.host);
+  const pauseBtn = $('#pause-btn');
+  const endBtn = $('#end-btn');
+  if (pauseBtn) {
+    pauseBtn.disabled = !canControl;
+    pauseBtn.title = canControl
+      ? pausedUI ? 'Resume the game' : 'Freeze the timers and bots'
+      : 'Only the host can pause';
+  }
+  if (endBtn) {
+    endBtn.disabled = !canControl;
+    endBtn.title = canControl
+      ? 'End the game for everyone'
+      : 'Only the host can end the game';
+  }
+  setPauseBtnLabel();
+}
+function wireGameControls() {
+  $('#pause-btn').addEventListener('click', () => {
+    if (!session || session.destroyed) return;
+    if (pausedUI) session.resume();
+    else session.pause();
+  });
+  $('#end-btn').addEventListener('click', () => {
+    if (!session || session.destroyed) return;
+    if (!confirm('End the game for everyone and back to the lobby?')) return;
+    session.abandon();
+  });
+}
+
+// ---- post-game stats screen ----------------------------------------------------------
+// Everything below is driven by `state.stats` alone — locally the engine
+// object is right there, online it arrives inside the full-state broadcast,
+// so no server round-trip is needed. When `state.stats` is missing (a very
+// old room state) the screen degrades to the old bare win message.
 function renderWin() {
+  const s = state;
+  const st = s.stats;
+  const statsBox = $('#win-stats');
+  statsBox.innerHTML = '';
+  const hasStats = !!(st && (st.resReceived || Object.keys(st.rolls || {}).length));
+  const winner = s.players.find((p) => p.id === s.winner);
+  if (!hasStats) {
+    renderLegacyWin();
+    statsBox.hidden = true;
+  } else {
+    renderStandings(st);
+    renderResourceStats(st);
+    renderRollStats(st);
+    statsBox.hidden = false;
+  }
+  $('#win-name').textContent = winner ? winner.name : 'Game ended';
+  $('#win-suffix').textContent = winner ? ' wins!' : '';
+  $('#win-trophy').textContent = winner ? '🏆' : '🏳️';
+  $('#win-note').hidden = !winner;
+  show('win');
+}
+
+// The podium: every player, rank + name + final score, 1st highlighted,
+// each row carrying its player color. Uses `stats.standings` when the
+// engine set it (a winner exists); a mid-game abandon ranks by live score.
+function renderStandings(st) {
+  const s = state;
+  const box = $('#win-scores');
+  box.innerHTML = '';
+  let rows;
+  if (st.standings && st.standings.length === s.players.length) {
+    rows = st.standings; // [{rank, id, name, score}]
+  } else {
+    rows = [...s.players]
+      .sort((a, b) => playerScore(s, b) - playerScore(s, a))
+      .map((p, i) => ({ rank: i + 1, id: p.id, name: p.name, score: playerScore(s, p) }));
+  }
+  rows.forEach((r, i) => {
+    const p = s.players.find((q) => q.id === r.id);
+    const color = p ? p.color : PLAYER_COLORS[(r.rank - 1) % PLAYER_COLORS.length];
+    const rank = i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : String(i + 1) + '.';
+    const row = el('div', 'win-row standings' + (i === 0 ? ' first' : ''));
+    row.style.borderLeftColor = color;
+    row.innerHTML =
+      `<span class="win-rank" aria-label="rank ${i + 1}">${rank}</span>` +
+      `<span class="turn-dot" style="background:${color}"></span>` +
+      `<b>${r.name}</b>` +
+      `<span class="win-score">${r.score}</span>`;
+    box.append(row);
+  });
+}
+
+// Resources-received table: each player × each resource (the icon sprite
+// from render.js), plus a per-player grand total; the largest total(s)
+// get the "most resources received" highlight.
+function renderResourceStats(st) {
+  const s = state;
+  const box = $('#win-stats');
+  const got = (pid) => (st.resReceived && st.resReceived[pid]) || {};
+  const rows = s.players.map((p) => {
+    const g = got(p.id);
+    const cells = RESOURCE_META.map((r) => g[r.key] || 0);
+    return { p, cells, total: cells.reduce((a, b) => a + b, 0) };
+  });
+  rows.sort((a, b) => b.total - a.total || a.p.name.localeCompare(b.p.name));
+  const topTotal = rows[0].total;
+  const head =
+    '<tr><th>Player</th>' +
+    RESOURCE_META.map((r) => `<th title="${r.label}">${resourceIcon(r.key, 16)}</th>`).join('') +
+    '<th>Total</th></tr>';
+  const body = rows
+    .map(({ p, cells, total }) =>
+      `<tr class="${total === topTotal && topTotal > 0 ? 'top-res' : ''}">` +
+      `<td><span class="turn-dot" style="background:${p.color}"></span>${p.name}</td>` +
+      cells.map((n) => `<td>${n}</td>`).join('') +
+      `<td><b>${total}</b></td></tr>`
+    ).join('');
+  const tied = rows.filter((r) => r.total === topTotal && topTotal > 0).map((r) => r.p.name);
+  const sec = el('section', 'stats-section');
+  sec.innerHTML =
+    '<h3>Most resources received</h3>' +
+    `<div class="stats-scroll"><table class="stats-table">${head}${body}</table></div>` +
+    (topTotal > 0
+      ? `<p class="mod-note">🏅 Most: <b>${tied.join(' & ')}</b> (${topTotal} cards received)</p>`
+      : '');
+  box.append(sec);
+}
+
+// Roll distribution: the most-rolled die sum + a small bar of all of 2–12.
+function renderRollStats(st) {
+  const box = $('#win-stats');
+  const counts = {};
+  for (let n = 2; n <= 12; n++) counts[n] = 0;
+  for (const [k, v] of Object.entries(st.rolls || {})) {
+    const n = Number(k);
+    if (n >= 2 && n <= 12) counts[n] = v || 0;
+  }
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  if (!total) return; // abandoned before the first roll — nothing to chart
+  let best = 2;
+  for (let n = 3; n <= 12; n++) if (counts[n] > counts[best]) best = n;
+  const maxC = Math.max(...Object.values(counts));
+  const bars = Object.keys(counts)
+    .map((n) =>
+      `<div class="roll-col" title="${n}: ${counts[n]} roll${counts[n] === 1 ? '' : 's'}">` +
+      `<div class="roll-bar${Number(n) === best ? ' best' : ''}" style="height:${Math.max(4, Math.round((counts[n] / maxC) * 100))}%"></div>` +
+      `<span class="roll-num">${n}</span></div>`
+    ).join('');
+  const sec = el('section', 'stats-section');
+  sec.innerHTML =
+    '<h3>Most-rolled number</h3>' +
+    `<p class="mod-note">🎲 <b>${best}</b> came up ${counts[best]} time${counts[best] === 1 ? '' : 's'} of ${total} rolls</p>` +
+    `<div class="roll-bars">${bars}</div>`;
+  box.append(sec);
+}
+
+// The pre-stats bare win message (kept as the graceful-degradation path for
+// room state without `state.stats`).
+function renderLegacyWin() {
   const s = state;
   const ranked = [...s.players].sort((a, b) => playerScore(s, b) - playerScore(s, a));
   const winner = s.players.find((p) => p.id === s.winner);
@@ -807,8 +1146,29 @@ function renderWin() {
       `<span class="win-score">${playerScore(s, p)}</span>`;
     box.append(row);
   });
-  $('#win-name').textContent = winner ? winner.name : '—';
-  show('win');
+}
+
+// The stats screen's "Back to lobby" button — and the straight-abandon path
+// when there's no game state left to show. Local play drops the session and
+// shows setup; online play re-locks the share-code gate when the room ended
+// by abandon (the seam the old abandon handler used). After a natural win
+// the gate stays unlocked, as "Change setup" used to leave it.
+function backToLobby() {
+  if (endKind === 'abandon' && !LOCAL_MODE && !netFallback) {
+    relockGate('abandon');
+    return;
+  }
+  if (fallbackTimer) {
+    clearTimeout(fallbackTimer);
+    fallbackTimer = null;
+  }
+  if (unsub) { unsub(); unsub = null; }
+  if (session) { session.destroy(); session = null; }
+  state = null;
+  show('setup');
+  buildSetup();
+  buildMapPanelRefresh();
+  if (endKind === 'abandon') toast('Game ended — back to setup');
 }
 
 // ---- online extras: share link + re-locking the gate ---------------------------------
@@ -913,9 +1273,14 @@ function rulesMarkup() {
 
       <section>
         <h3>Setup</h3>
-        <p>2–4 players. Everyone gets a free starting hand and is placed on the
-        board with one settlement and one road (free, on spread-out coast corners
-        that don't touch each other).</p>
+        <p>2–4 players. Everyone starts with the free 7-card hand (2 wood,
+        2 brick, 2 sheep, 1 peanut — the "start resources" mod can change it).
+        Then, going around the table, everyone places <b>2 settlements</b> —
+        each on an empty corner that touches at most 2 hexes and doesn't sit
+        next to any other building — and then <b>2 roads</b>, each one out
+        from one of your own settlements. All of it is free. Rolling begins
+        after the last road is down. (If the host turns on the timer, a stalled
+        step is auto-played for you.)</p>
       </section>
 
       <section>
@@ -923,7 +1288,8 @@ function rulesMarkup() {
         <p>Each turn starts with a roll of two dice. Every hex whose number matches
         the roll hands out its resource — 1 per settlement, 2 per city, to each
         player built on that hex. The desert never produces. You can hold at
-        most <b>7</b> cards of any one resource.</p>
+        most <b>7</b> cards of any one resource. If the <b>very first roll</b> of
+        the game is a 7, roll again.</p>
       </section>
 
       <section>
@@ -1023,17 +1389,13 @@ function boot() {
   });
   $('#start').addEventListener('click', () => startGame(false));
 
-  // win screen
+  // pause / end controls (host-only online; local play is always yours)
+  wireGameControls();
+  updateGameControls();
+
+  // win / stats screen
   $('#play-again').addEventListener('click', () => startGame(true));
-  $('#to-setup').addEventListener('click', () => {
-    if (session) session.destroy();
-    if (unsub) unsub();
-    session = null;
-    state = null;
-    show('setup');
-    buildSetup();
-    buildMapPanelRefresh();
-  });
+  $('#to-setup').addEventListener('click', () => backToLobby());
 
   // gate: only reveal the game after a code
   // (?play=1 / ?local=1 are dev shortcuts — jump straight into a fresh local game)

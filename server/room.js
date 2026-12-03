@@ -6,6 +6,17 @@
 //   - bots are driven server-side with `chooseBotAction` on a ~1.2s timer;
 //   - every applied action broadcasts the full plain-JSON state to all
 //     attached human sockets; `{type:'end'}` when a winner is set.
+//   - turn / placement timers (host-configured seconds, 0 = off): while it is
+//     a HUMAN's step, a countdown is armed and broadcast as
+//     `{type:'timer', until, kind}` (epoch ms; `until: null` = no active
+//     timer). On expiry the server auto-plays: a normal turn = a minimal safe
+//     turn (roll — production is still collected — move the robber if a 7,
+//     then pass); a placement step = the best legal placement (the shared bot
+//     heuristic, first legal on tie/fallback). Bots never time out.
+//   - `pause()` / `resume()` freeze (and re-arm) the timer and suspend bot
+//     turns, broadcasting `{type:'pause'}` / `{type:'resume'}`; the flag also
+//     lives on `state.paused` so a re-joining client sees it. `abandon(id)`
+//     (host-only) ends the room for everyone: `{type:'abandon'}`.
 //
 // Turn order is seat order over ALL players (humans + bots interleaved):
 // [h1, b1..bN, h2, h3, ...] — a late human join is appended to the end.
@@ -16,7 +27,8 @@
 // In-memory only (v1): a server restart drops open rooms.
 
 import { Game } from '../web/game/engine.js';
-import { newBot, chooseBotAction } from '../web/game/bots.js';
+import { newBot, chooseBotAction, choosePlacement } from '../web/game/bots.js';
+import { clampTimers } from '../web/game/mods.js';
 
 export const MAX_PLAYERS = 4;
 export const BOT_DELAY_MS = 1200;
@@ -33,6 +45,8 @@ export class Room {
    * @param {string} [cfg.hostColor]
    * @param {Array}  [cfg.bots]        [{name, personality, level}]
    * @param {number} [cfg.botDelayMs]  bot thinking delay (tests use ~1ms)
+   * @param {number} [cfg.turnLimit]       seconds for a human's normal turn (0 = off)
+   * @param {number} [cfg.placementLimit]  seconds for a human's placement step (0 = off)
    */
   constructor({
     code,
@@ -43,15 +57,22 @@ export class Room {
     hostColor,
     bots = [],
     botDelayMs = BOT_DELAY_MS,
+    turnLimit,
+    placementLimit,
   } = {}) {
     this.code = code;
     this.botDelayMs = botDelayMs;
     this.over = false;
+    this.paused = false;
     this.humans = []; // [{id, name}]
     this.botSpecs = new Map(); // bot player id -> bot spec (from bots.js)
     this.socketPlayer = new Map(); // socket -> player id
     this.playerSockets = new Map(); // player id -> Set<socket>
     this._botTimer = null;
+    this._timerHandle = null; // turn/placement countdown setTimeout
+    this._timer = null; // {until} epoch ms the countdown expires
+    this._timerRemain = null; // ms left, saved across pause/resume + within-turn actions
+    this._timerKey = null; // the step/turn the current timer is armed for
     this._usedColors = new Set();
 
     const host = { id: 'h1', name: String(hostName || 'Host'), color: hostColor || PALETTE[0] };
@@ -67,11 +88,20 @@ export class Room {
       this.botSpecs.set(id, spec);
     }
 
-    this.game = new Game({ players, seed, archetype: map, mods });
+    this.game = new Game({
+      players,
+      seed,
+      archetype: map,
+      mods,
+      timers: clampTimers({ turn: turnLimit, placement: placementLimit }),
+    });
     this.game.start();
     // Kick off the loop: the first turn is h1's (human) so this is usually a
     // no-op — it exists so a hostless/odd setup can't wedge either.
     this._driveIfBotTurn();
+    // Arm the countdown for the first human placement step, if the host
+    // configured a placement limit.
+    this._armTimer();
   }
 
   // ---- colors -----------------------------------------------------------------
@@ -212,6 +242,7 @@ export class Room {
     if (s.winner) {
       this.over = true;
       this._clearBotTimer();
+      this._clearTimer();
       this.broadcast({ type: 'end' });
       return;
     }
@@ -219,6 +250,7 @@ export class Room {
     if (this.botSpecs.has(cur.id)) this.driveBotTurn(cur.id);
     // Human's turn: if they have no attached socket, the room simply waits —
     // the client reconnects and re-joins by name (full state is on the reply).
+    this._armTimer();
   }
 
   // ---- bots ------------------------------------------------------------------------
@@ -226,11 +258,18 @@ export class Room {
    *  `afterAction()` (which drives the next bot if the turn landed on one). */
   driveBotTurn(playerId) {
     if (this.over) return;
+    if (this.paused) return; // suspended; resume() re-drives a pending bot turn
     this._clearBotTimer();
     this._botTimer = setTimeout(() => {
       this._botTimer = null;
       const s = this.game.state;
-      if (s.winner) return;
+      if (this.over || s.winner) return;
+      if (this.paused) {
+        // Paused mid-think (defensive — pause() clears the timer): pick the
+        // turn back up in a moment so a resume still finds it in flight.
+        this._botTimer = setTimeout(() => this.driveBotTurn(playerId), 500);
+        return;
+      }
       const cur = s.players[s.turn];
       if (cur.id !== playerId || !this.botSpecs.has(cur.id)) return; // afterAction drives the right bot
       let action;
@@ -243,10 +282,16 @@ export class Room {
       try {
         this.game.applyAction(action);
       } catch (e) {
-        // A bot must never wedge the game: fall back to roll-then-pass.
+        // A bot must never wedge the game: fall back to the safest legal move.
         try {
-          if (!this.game.state.rolled) this.game.applyAction({ type: 'roll' });
-          this.game.applyAction({ type: 'pass' });
+          if (this.game.state.placement) {
+            const legal = this.game.legalActions(cur.id).filter((a) => a.ok);
+            if (!legal.length) throw new Error('no legal placement for bot');
+            this.game.applyAction(legal[0]);
+          } else {
+            if (!this.game.state.rolled) this.game.applyAction({ type: 'roll' });
+            this.game.applyAction({ type: 'pass' });
+          }
         } catch (e2) {
           console.error('[catow-ws] bot turn stuck', e2);
           return;
@@ -268,9 +313,146 @@ export class Room {
     }
   }
 
+  // ---- turn / placement timers -------------------------------------------------
+  /** What step the armed countdown belongs to (a placement step or a turn).
+   *  When the key changes after an action the new step gets a FRESH limit;
+   *  actions within the same step/turn (e.g. a build before passing) keep
+   *  counting down the same clock. */
+  _stepKey() {
+    const s = this.game.state;
+    if (s.placement) return `pl-${s.placement.piece}-${s.placement.round}-${s.placement.step}`;
+    return `t-${s.turnCount}`;
+  }
+
+  /** Arm (or clear + clear-broadcast) the countdown for the current step.
+   *  Only human steps are ever timed; bot steps, 0-limit configs, a paused
+   *  room, or a finished game all broadcast `{type:'timer', until: null}`
+   *  so clients drop any visible countdown. */
+  _armTimer() {
+    const s = this.game.state;
+    this._clearTimer();
+    const cur = s.players[s.turn];
+    const limit = s.placement ? s.timers.placement : s.timers.turn;
+    if (s.winner || this.over || this.paused || !limit || this.botSpecs.has(cur.id)) {
+      this._timerKey = this._stepKey();
+      this.broadcast({ type: 'timer', until: null });
+      return;
+    }
+    const key = this._stepKey();
+    let remainMs = key === this._timerKey ? (this._timerRemain ?? limit * 1000) : limit * 1000;
+    this._timerKey = key;
+    this._timerRemain = remainMs;
+    const until = Date.now() + remainMs;
+    this._timer = { until };
+    this._timerHandle = setTimeout(() => this._autoPlay(), Math.max(0, remainMs));
+    this.broadcast({ type: 'timer', until, kind: s.placement ? 'placement' : 'turn' });
+  }
+
+  _clearTimer() {
+    if (this._timerHandle) {
+      clearTimeout(this._timerHandle);
+      this._timerHandle = null;
+    }
+    this._timer = null;
+  }
+
+  /** Timer expired: auto-play for the stalled human.
+   *   - placement step: the best legal placement (the shared bot heuristic;
+   *     the first legal option in stable order if that ever bails out);
+   *   - normal turn: a minimal safe turn — roll (production is still
+   *     collected), move the robber if a 7 forced it (parking on a hex with
+   *     no buildings), then pass.
+   *  The action goes through the normal afterAction() path, so state,
+   *  stats and the next timer all update as usual. */
+  _autoPlay() {
+    this._timerHandle = null;
+    this._timerRemain = null;
+    const s = this.game.state;
+    if (this.over || s.winner || this.paused) return;
+    const cur = s.players[s.turn];
+    if (this.botSpecs.has(cur.id)) return; // bots run on their own cadence
+    try {
+      if (s.placement) {
+        const auto = choosePlacement(newBot(cur.name, 'balanced', 'medium'), this.game);
+        if (auto.type === 'placeSettlement' || auto.type === 'placeRoad') {
+          this.game.applyAction(auto);
+        } else {
+          const legal = this.game.legalActions(cur.id).filter((a) => a.ok);
+          if (!legal.length) throw new Error('no legal placement on timeout');
+          this.game.applyAction(legal[0]);
+        }
+      } else {
+        this.game.applyAction({ type: 'roll' });
+        if (this.game.state.robberPending) {
+          this.game.applyAction({ type: 'moveRobber', hex: this._autoRobberHex() });
+        }
+        this.game.applyAction({ type: 'pass' });
+      }
+    } catch (e) {
+      console.error('[catow-ws] auto-play failed', e);
+      return;
+    }
+    this.afterAction();
+  }
+
+  /** A hex to park the robber on for a timed-out 7: keep the current hex if
+   *  it has no buildings, else the first building-free hex (stable order). */
+  _autoRobberHex() {
+    const s = this.game.state;
+    const empty = (hi) =>
+      !s.hexVertices[hi].some((v) => s.players.some((q) => q.settlements.includes(v) || q.cities.includes(v)));
+    if (empty(s.robberHex)) return s.robberHex;
+    for (let hi = 0; hi < s.hexes.length; hi++) if (empty(hi)) return hi;
+    return s.robberHex;
+  }
+
+  // ---- pause / resume / abandon --------------------------------------------------
+  /** Freeze the game: clear the countdown (remembering its remaining time),
+   *  suspend bot turns, set `state.paused`, broadcast `{type:'pause'}`. */
+  pause() {
+    const s = this.game.state;
+    if (this.paused || this.over || s.winner) return;
+    this.paused = true;
+    s.paused = true;
+    if (this._timer) this._timerRemain = Math.max(0, this._timer.until - Date.now());
+    this._clearTimer();
+    this._clearBotTimer();
+    this.broadcast({ type: 'pause' });
+  }
+
+  /** Unfreeze: re-arm any remaining countdown, re-drive a suspended bot turn,
+   *  clear `state.paused`, broadcast `{type:'resume'}`. */
+  resume() {
+    const s = this.game.state;
+    if (!this.paused || this.over || s.winner) return;
+    this.paused = false;
+    s.paused = false;
+    this.broadcast({ type: 'resume' });
+    this._armTimer();
+    this._driveIfBotTurn();
+  }
+
+  /** End the room for EVERYONE (back to the lobby). Host-only: any other
+   *  sender gets a `not-host` error. Broadcasts `{type:'abandon'}`. */
+  abandon(byPlayerId) {
+    if (this.over) return false;
+    if (byPlayerId !== 'h1') {
+      this._sendError([...(this.playerSockets.get(byPlayerId) || [])], 'not-host');
+      return false;
+    }
+    this.over = true;
+    this.paused = false;
+    this.game.state.paused = false;
+    this._clearBotTimer();
+    this._clearTimer();
+    this.broadcast({ type: 'abandon' });
+    return true;
+  }
+
   /** Stop all timers (GC / server shutdown). */
   destroy() {
     this._clearBotTimer();
+    this._clearTimer();
     this.over = true;
   }
 }

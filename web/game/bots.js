@@ -13,11 +13,14 @@
 //   LEVELS                   ['easy','medium','hard']
 //   newBot(name, personality, level) -> { name, personality, level }
 //   chooseBotAction(bot, game) -> ONE engine action for the bot's current turn:
-//     { type:'roll' } | { type:'moveRobber', hex } | { type:'build', kind, cell }
-//     | { type:'buy', offer, demand } | { type:'trade', with, offer, demand }
-//     | { type:'pass' }
+//     { type:'placeSettlement', cell } | { type:'placeRoad', cell } (opening
+//     placement) | { type:'roll' } | { type:'moveRobber', hex }
+//     | { type:'build', kind, cell } | { type:'buy', offer, demand }
+//     | { type:'trade', with, offer, demand } | { type:'pass' }
 //     The bot operates on the CURRENT player (game.state.players[state.turn]) —
 //     the server calls it only when it is the bot's turn.
+//   choosePlacement(bot, game) -> the best legal opening placement action
+//     (shared deterministic heuristic; also used by timer auto-play).
 //   runBotTurn(bot, game, cap?) -> convenience loop: roll -> actions -> pass.
 //     Applies each action via game.applyAction; returns game.state; stops when
 //     the turn ends (pass) or a winner is set.
@@ -306,6 +309,41 @@ function pickRobberHex(bot, game) {
   return best;
 }
 
+// ---- opening placement heuristic ---------------------------------------------
+// Deterministic (no rng): settle where the best-probability-number hexes pay
+// (plus income diversity and open neighbors for future expansion); put roads
+// on the hottest hexes touching your own settlements. All three personalities
+// share it; ties keep the lowest-index option, so the choice is stable.
+export function choosePlacement(bot, game) {
+  const s = game.state;
+  if (!s.placement) return { type: 'pass' }; // defensive
+  const p = s.players[s.turn];
+  const legal = game.legalActions(p.id).filter((a) => a.ok);
+  if (!legal.length) return { type: 'pass' }; // defensive
+  let best = legal[0];
+  let bestV = -Infinity;
+  for (const a of legal) {
+    let v;
+    if (a.type === 'placeSettlement') {
+      const info = vertexIncome(game, a.cell);
+      v = info.quality + info.distinct * 0.5;
+      const adj = s.vertexAdj[a.cell] || [];
+      v += adj.filter((u) =>
+        !s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u))
+      ).length * 0.3;
+    } else {
+      const h = s.hexes[s.edges[a.cell].hex];
+      v = h && h.number != null && NUM_W[h.number] != null ? NUM_W[h.number] : 0.3;
+      v += roadValue(bot, game, p, a.cell) * 0.5; // chain-building still helps
+    }
+    if (v > bestV) {
+      bestV = v;
+      best = a;
+    }
+  }
+  return { type: best.type, cell: best.cell };
+}
+
 // ---- main entry: one action ---------------------------------------------------
 // Trade/buy bar: a swap only fires when clearly favorable; lower it near the
 // win line so a bot that has "nothing great" still keeps moving toward the
@@ -334,6 +372,7 @@ export function chooseBotAction(bot, game) {
   const s = game.state;
   if (s.winner) return { type: 'pass' }; // defensive: nothing to do
   const p = s.players[s.turn]; // the server only calls us on the bot's turn
+  if (s.placement) return choosePlacement(bot, game); // opening step first
   if (!s.rolled) return { type: 'roll' };
   if (s.robberPending) return { type: 'moveRobber', hex: pickRobberHex(bot, game) };
 

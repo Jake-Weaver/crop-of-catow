@@ -12,9 +12,9 @@ import { startServer, newCode } from './index.js';
 
 // Fail fast if the suite wedges (bot timers keep the loop alive).
 const kill = setTimeout(() => {
-  console.error('index.test.js: timed out (30s)');
+  console.error('index.test.js: timed out (45s)');
   process.exit(1);
-}, 30000);
+}, 45000);
 kill.unref();
 
 const { server } = startServer();
@@ -70,12 +70,16 @@ await checkHealth();
 assert.equal(newCode().length, 8, 'codes are 8 chars');
 
 const a = client(); // host
+// placementLimit: 1 — stalled HUMAN placement steps auto-play after 1s
+// (bots never time out), so the opening phase drains without any client
+// placement actions; normal turns have no limit (turn: 0 = off).
 a.send({
   type: 'create',
   seed: 3,
   map: 'standard',
   host: { name: 'Host', color: '#e0392b' },
   bots: [{ name: 'Bee', personality: 'balanced', level: 'easy' }],
+  placementLimit: 1,
 });
 const roomA = await a.next();
 assert.equal(roomA.type, 'room', 'host gets {type:room}');
@@ -103,6 +107,18 @@ async function waitState(cl, pred, timeoutMs = 8000) {
 // The existing client also sees the join (full-state broadcast).
 await waitState(a, (m) => m.type === 'state' && m.state.players.some((p) => p.id === 'h2'));
 
+// The opening placement phase drains on its own (placementLimit: 1 auto-plays
+// each stalled human step after 1s; the bot takes its steps on its 1.2s
+// cadence). Rolls only exist once `state.placement` is null.
+const placed = await waitState(
+  a,
+  (m) => m.type === 'state' && m.state.placement === null,
+  30000
+);
+const h1P = placed.state.players.find((p) => p.id === 'h1');
+assert.equal(h1P.settlements.length, 2, 'h1 auto-placed two settlements');
+assert.equal(h1P.roads.length, 2, 'h1 auto-placed two roads');
+
 // Host's turn: roll + pass, then the bot b1 is driven (1.2s default delay),
 // then it's h2's turn — the friend's action is applied by the server.
 a.send({ type: 'action', action: { type: 'roll' } });
@@ -126,8 +142,13 @@ await a.next(); // the pass broadcast
 const landed = await waitTurn(b, 2);
 assert.ok(landed.state.rolled === false, 'a fresh turn for the friend');
 b.send({ type: 'action', action: { type: 'roll' } });
-const bRolled = await b.next();
-assert.equal(bRolled.type, 'state');
+// A {type:'timer'} broadcast (the turn-2 step's cleared countdown) can sit in
+// the queue ahead of the roll state, so wait for the matching state.
+const bRolled = await waitState(
+  b,
+  (m) => m.type === 'state' && m.state.turn === 2 && Array.isArray(m.state.lastRoll),
+  15000
+);
 assert.equal(bRolled.state.turn, 2, 'friend is now the current turn');
 assert.ok(Array.isArray(bRolled.state.lastRoll), 'the friend action was applied');
 

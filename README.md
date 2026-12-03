@@ -74,6 +74,7 @@ Run git in `/opt/crop-of-catow` **as `bobweaver`** (root → "dubious ownership"
 | Rooms gone, games reset after a VPS reboot | By design — rooms are in memory (v1, no persistence) | The host starts a fresh game and shares the new link |
 | Whole site down / cert error | Caddy or Let's Encrypt issue | `systemctl restart caddy`; check DNS still points at the VPS |
 | Lock screen won't open a code | Code typo, or room code not issued by the server | Re-open the exact code link you were sent |
+| My turn "played itself" / I missed my move | The room was created with a turn/placement timer (`turnLimit`/`placementLimit`) — a stalled human step auto-plays on expiry (roll + robber park + pass, or the auto-placement pick) | Re-join and play on; a host starting a fresh game can set the limits to `0` (off) |
 
 **Re-deploy by hand:** `sudo systemctl start crop-of-catow-pull.service` (or just push to `main`).
 **Restart ws:** `sudo systemctl restart catow-ws.service`. **Don'ts:** this repo is the only source — never

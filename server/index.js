@@ -5,12 +5,21 @@
 //    upgrade is accepted unconditionally, so no path-strip is needed)
 //
 // Protocol (canonical — see STATE.md):
-//   client -> {type:'create', seed?, map, mods, host:{name,color}, bots:[...]}
+//   client -> {type:'create', seed?, map, mods, host:{name,color}, bots:[...],
+//              turnLimit?, placementLimit?}   (seconds, 0 = off, max 600;
+//              clamped server-side — a bad value falls back to the default)
 //   client -> {type:'join', code, name}
 //   client -> {type:'action', action}
+//   client -> {type:'pause'} | {type:'resume'}   (host; freezes timers + bots)
+//   client -> {type:'abandon'}                    (HOST only -> not-host else)
 //   server -> {type:'room', code, state, you}
 //   server -> {type:'state', state} | {type:'error', error} | {type:'end'}
-//   `error` is one of: no-such-room | room-full | room-over
+//   server -> {type:'timer', until, kind}         (until = epoch ms, null =
+//              no active countdown; kind = 'turn' | 'placement')
+//   server -> {type:'pause'} | {type:'resume'} | {type:'abandon'}
+//              (abandon: the room is over for everyone — clients go to the
+//              lobby; the game's `state.paused` flag covers re-joiners)
+//   `error` is one of: no-such-room | room-full | room-over | not-host
 //   (protocol) or bad-message (malformed JSON / payload) | unknown-message
 //   (unknown type) or an engine message (illegal action, e.g. building
 //   before moving the robber on a 7). Malformed input never crashes: each
@@ -109,6 +118,12 @@ export function startServer() {
             hostName: String(host.name || 'Host').slice(0, 18),
             hostColor: typeof host.color === 'string' && host.color ? host.color : undefined,
             bots,
+            // Turn / placement timers (seconds, 0 = off). Room clamps them via
+            // clampTimers(), so a garbage value can't break the room.
+            turnLimit: Number.isFinite(Number(msg.turnLimit)) ? Number(msg.turnLimit) : undefined,
+            placementLimit: Number.isFinite(Number(msg.placementLimit))
+              ? Number(msg.placementLimit)
+              : undefined,
           });
           rooms.set(room.code, room);
           binding = { code: room.code, playerId: 'h1' };
@@ -167,6 +182,23 @@ export function startServer() {
           // Engine validation errors (not your turn, move-the-robber-before-
           // building on a 7, illegal build, ...) come back as {type:'error'}.
           room.handleAction(binding.playerId, msg.action, ws);
+        } else if (msg.type === 'pause' || msg.type === 'resume') {
+          if (!binding) return send(ws, { type: 'error', error: 'bad-message' });
+          const room = rooms.get(binding.code);
+          if (!room) return send(ws, { type: 'error', error: 'no-such-room' });
+          // Only the host controls pause/resume (anyone can be told to pause
+          // via a broadcast, but only h1 can trigger it).
+          if (binding.playerId !== 'h1')
+            return send(ws, { type: 'error', error: 'not-host' });
+          if (msg.type === 'pause') room.pause();
+          else room.resume();
+        } else if (msg.type === 'abandon') {
+          if (!binding) return send(ws, { type: 'error', error: 'bad-message' });
+          const room = rooms.get(binding.code);
+          if (!room) return send(ws, { type: 'error', error: 'no-such-room' });
+          // room.abandon() enforces host-only (sends `not-host` to the
+          // sender) and broadcasts {type:'abandon'} to everyone.
+          room.abandon(binding.playerId);
         } else {
           send(ws, { type: 'error', error: 'unknown-message' });
         }
