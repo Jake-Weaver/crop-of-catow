@@ -62,12 +62,35 @@
         </div>
         <aside class="side">
           <div class="card" id="players"></div>
-          <div class="card">
-            <div id="actions">
-              <div id="ab-main" class="ab-main"></div>
-              <div id="ab-buy" class="ab-sub" hidden></div>
-              <div id="ab-trade" class="ab-sub" hidden></div>
+          <!-- hand + build/trade actions: one bottom sheet on mobile -->
+          <div class="m-panel" id="hand-panel">
+            <div class="card" id="hand-card">
+              <h2>Your hand</h2>
+              <div id="hand-reserves" class="reserves"></div>
+              <div id="hand-dev" class="dev-fan"></div>
+              <p class="mod-note" id="hand-hint" hidden></p>
             </div>
+            <div class="card">
+              <div id="actions">
+                <div id="ab-main" class="ab-main"></div>
+                <div id="ab-dev" class="ab-sub" hidden></div>
+                <div id="ab-buy" class="ab-sub" hidden></div>
+                <div id="ab-trade" class="ab-sub" hidden></div>
+              </div>
+            </div>
+          </div>
+          <div class="card" id="chat-card">
+            <h2>Chat</h2>
+            <div id="chat-list" class="chat-list" aria-live="polite"></div>
+            <form id="chat-form" class="chat-form">
+              <input id="chat-input" class="input" type="text" maxlength="200"
+                     placeholder="Say something…" autocomplete="off" aria-label="Chat message">
+              <button class="btn" type="submit">Send</button>
+            </form>
+          </div>
+          <div class="card" id="log-card">
+            <h2>Game log</h2>
+            <div id="game-log" class="log-list"></div>
           </div>
           <div class="card game-controls">
             <div id="game-controls">
@@ -76,6 +99,12 @@
             </div>
             <p class="mod-note">Pause freezes the clocks and the bots. End takes
               everyone back to the lobby.</p>
+          </div>
+          <!-- mobile tab strip (hidden on desktop) -->
+          <div class="m-tabs" role="tablist" aria-label="Panels">
+            <button class="m-tab" data-tab="hand" type="button">🃏 Hand</button>
+            <button class="m-tab" data-tab="chat" type="button">💬 Chat</button>
+            <button class="m-tab" data-tab="log" type="button">📜 Log</button>
           </div>
         </aside>
       </div>

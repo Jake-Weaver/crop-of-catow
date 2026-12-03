@@ -10,13 +10,16 @@
 //   new Game({ players, seed, archetype, mods, rng, timers })
 //     .start()            build board + opening, ready to play
 //     .applyAction(act)  dispatch placeSettlement | placeRoad | roll | moveRobber
-//                        | build | trade | buy | pass
+//                        | build | trade | buy (resources OR {DEV:1} dev card)
+//                        | playDevCard | pass
 //     .rollDice()
 //     .moveRobber(hexIndex)
 //     .placeSettlement(playerId, vertexId)  opening placement (free)
 //     .placeRoad(playerId, edgeIndex)       opening placement (free)
 //     .build(playerId, kind, cell)   kind: settlement|city|road|knight
 //     .bankTrade(playerId, offer, demand)
+//     .buyDevCard(playerId)          bank trade: 1 sheep + 1 ore + 1 peanut
+//     .playDevCard(playerId, card, payload)
 //     .playerTrade(p1, p2, offer, demand)
 //     .discard(playerId, cards)
 //     .score(playerId)
@@ -28,8 +31,23 @@
 // Opening placement: after .start(), players place 2 settlements each (turn
 // order) then 2 roads each (turn order) via placeSettlement / placeRoad.
 // state.placement = {piece:'settlement'|'road', round:1|2, step} | null.
+// Draft road rule: road #1 (road round 1) must touch the player's SECOND
+// (most recently placed) settlement; road #2 (round 2) the FIRST — a player
+// can never put both roads on the same settlement.
+// Post-draft settlement rule: a settlement may only be BUILT on a vertex
+// adjacent to at least one of the player's own roads (and, as before, not
+// edge-adjacent to any other settlement/city).
+// Development cards: bought from the bank (1 sheep + 1 ore + 1 peanut for a
+// card from the shuffled 25-card devDeck) into the player's hidden hand
+// (player.devCards, plain JSON — the UI hides other players' card faces);
+// played with playDevCard (one per turn): knight (+1 army, may move the
+// robber + steal, no discard), roadBuilder (one free road), yearOfPlenty
+// (+2 of the named resource), vp (+1 hidden VP, player.vpCards, in score).
+// Largest army uses the EFFECTIVE army: player.army (knights played/built)
+// + knight cards still held in devCards.
 // state.stats tracks rolls, per-player resources received, and final
-// standings (set when a winner is found).
+// standings (set when a winner is found); state.log keeps the most recent
+// 100 per-roll entries (gain, robber, short events — see STATE.md).
 //
 // All "cards" are resource strings from RESOURCES (+DESERT as a non-resource tile).
 
@@ -38,6 +56,7 @@ import {
   deriveGeometry,
   vertexAdjacency,
   mulberry32,
+  shuffle,
   RESOURCES,
   DESERT,
 } from './maps.js';
@@ -51,6 +70,14 @@ export const BUILD_COSTS = {
   knight: { PEANUTS: 5 },
 };
 const CAP = 7;
+
+// Development cards. The deck per game: 10 knight, 5 of each other card
+// (25 total), drawn shuffled from the game rng (state.devDeck).
+export const DEV_CARDS = ['knight', 'roadBuilder', 'yearOfPlenty', 'vp'];
+// Bank price of a dev card (official: 1 ore + 1 wool/sheep + 1 grain/peanut).
+export const DEV_COST = { SHEEP: 1, ORE: 1, PEANUTS: 1 };
+// Per-roll log kept on state.log: the most recent LOG_CAP entries.
+export const LOG_CAP = 100;
 
 const DEFAULT_PLAYERS = [
   { id: 'p1', name: 'Red', color: '#e0392b' },
@@ -108,7 +135,9 @@ export class Game {
         settlements: [], // vertex ids
         cities: [], // vertex ids
         roads: [], // edge ids
-        army: 0,
+        army: 0, // knights played (built for 5 peanuts or via a knight card)
+        devCards: [], // hidden dev-card hand: ['knight','roadBuilder','yearOfPlenty','vp',...]
+        vpCards: 0, // victory-point cards played (hidden +1 VP each, in score)
       })),
       robberHex: 0,
       turn: 0,
@@ -121,6 +150,9 @@ export class Game {
       winner: null,
       started: false,
       placement: null, // {piece:'settlement'|'road', round:1|2, step} | null
+      devDeck: null, // 25-card shuffled dev deck (drawn from the top of this list)
+      devPlayed: false, // one dev card per turn (reset on pass)
+      log: [], // per-roll entries, most recent LOG_CAP (see STATE.md)
       stats: { rolls: {}, resReceived: {}, rollHistory: [], standings: null },
       timers: this.timers, // {turn, placement} seconds (0 = off) — set by the host
       paused: false, // transport-level flag (the server/session toggles it)
@@ -161,6 +193,17 @@ export class Game {
       for (const k of Object.keys(startRes)) this._grant(p, k, startRes[k] || 0);
     }
 
+    // Development deck (25 cards), shuffled with the game rng — deterministic
+    // per seed. Cards are dealt face-up to the buyer's hidden hand
+    // (player.devCards); the UI is responsible for hiding other players' faces.
+    const deck = [];
+    for (let i = 0; i < 10; i++) deck.push('knight');
+    for (const t of ['roadBuilder', 'yearOfPlenty', 'vp'])
+      for (let i = 0; i < 5; i++) deck.push(t);
+    s.devDeck = shuffle(deck, this.rng);
+    s.log = [];
+    s.devPlayed = false;
+
     // Real opening placement: 2 settlements each (turn order), then 2 roads
     // each (turn order). Players drive it with placeSettlement / placeRoad.
     s.placement = { piece: 'settlement', round: 1, step: 0 };
@@ -174,7 +217,11 @@ export class Game {
   // (via an edge) to any existing settlement/city of any player.
   // Road legality: edge not yet taken by any road, adjacent to one of the
   // placer's own settlements/cities (occupying an edge also forbids a second
-  // road of any player's on it).
+  // road of any player's on it). DRAFT ROAD RULE: in the road phase, road #1
+  // (round 1) must touch the placer's SECOND (most recently placed)
+  // settlement and road #2 (round 2) the FIRST — both roads can never sit on
+  // the same settlement. (A late joiner with one settlement + one road
+  // places next to its only settlement.)
   _placementSettlementLegal(v) {
     const s = this.state;
     if (!Number.isInteger(v) || v < 0 || v >= s.vertices.length) return false;
@@ -193,6 +240,13 @@ export class Game {
     if (!Number.isInteger(e) || e < 0 || e >= s.edges.length) return false;
     if (s.players.some((q) => q.roads.includes(e))) return false;
     const ed = s.edges[e];
+    if (s.placement && s.placement.piece === 'road') {
+      const n = p.settlements.length;
+      // road #1 (round 1) -> most recent settlement; road #2 (round 2) -> first.
+      const req = !n ? null : s.placement.round === 1 ? p.settlements[n - 1] : p.settlements[0];
+      if (req != null && ed.a !== req && ed.b !== req)
+        return false;
+    }
     return (
       p.settlements.includes(ed.a) || p.cities.includes(ed.a) ||
       p.settlements.includes(ed.b) || p.cities.includes(ed.b)
@@ -220,7 +274,10 @@ export class Game {
     const p = this._player(playerId);
     if (p.roads.includes(cell)) throw new Error('you already own that edge');
     if (!this._placementRoadLegal(p, cell))
-      throw new Error('a road must free-touch one of your own settlements');
+      throw new Error(
+        'a road must touch the settlement it is assigned to (draft rule: ' +
+          'road #1 -> your second settlement, road #2 -> your first)'
+      );
     p.roads.push(cell);
     this._advancePlacement();
     return p;
@@ -306,7 +363,13 @@ export class Game {
         this.playerTrade(me.id, action.with, action.offer, action.demand);
         break;
       case 'buy':
-        this.bankTrade(me.id, action.offer, action.demand);
+        // demand {DEV: 1} = buy a dev card (fixed DEV_COST), else a normal
+        // bank trade {offer:{RES:amt}, demand:{RES:1}}.
+        if (action.demand && action.demand.DEV) this.buyDevCard(me.id);
+        else this.bankTrade(me.id, action.offer, action.demand);
+        break;
+      case 'playDevCard':
+        this.playDevCard(me.id, action.card, action);
         break;
       case 'pass':
         this.pass(me.id);
@@ -339,6 +402,11 @@ export class Game {
     s.stats.rolls[roll] = (s.stats.rolls[roll] || 0) + 1;
     s.stats.rollHistory.push(roll);
     if (s.stats.rollHistory.length > 10) s.stats.rollHistory.shift();
+    // Per-roll log entry (kept to the most recent LOG_CAP). `gain` is filled
+    // by _produce; `robber` by the robber/knight move; `events` by the
+    // builds / bank buys / dev-card plays of this turn.
+    s.log.push({ n: s.turnCount + 1, roll: [a, b], gain: {}, robber: null, events: [] });
+    if (s.log.length > LOG_CAP) s.log.splice(0, s.log.length - LOG_CAP);
     s.rolled = true;
     if (roll === 7) {
       s.robberPending = true; // current player must move the robber
@@ -356,6 +424,7 @@ export class Game {
 
   _produce(roll) {
     const s = this.state;
+    const entry = s.log[s.log.length - 1]; // this roll's log entry (if any)
     for (const h of s.hexes) {
       if (h.number !== roll || h.resource === DESERT) continue;
       for (const v of s.hexVertices[h.index]) {
@@ -363,7 +432,13 @@ export class Game {
           let mult = 0;
           if (p.settlements.includes(v)) mult = 1;
           if (p.cities.includes(v)) mult = 2;
-          if (mult) this._grant(p, h.resource, mult);
+          if (mult) {
+            this._grant(p, h.resource, mult);
+            if (entry) {
+              entry.gain[p.id] = entry.gain[p.id] || {};
+              entry.gain[p.id][h.resource] = (entry.gain[p.id][h.resource] || 0) + mult;
+            }
+          }
         }
       }
     }
@@ -379,23 +454,27 @@ export class Game {
     }
     s.robberHex = hexIndex;
     s.robberPending = false;
-
-    // Steal one random card from a random player on this tile (if any).
+    const entry = s.log[s.log.length - 1];
+    if (entry) entry.robber = { hex: hexIndex, movedBy: playerId };
+    this._stealFromHex(hexIndex, playerId);
+    return s;
+  }
+  // Steal one random card from a random player who touches `hexIndex` (if
+  // any). Shared by the 7-roll robber move and a knight's optional move.
+  _stealFromHex(hexIndex, playerId) {
+    const s = this.state;
     const victims = s.players.filter((p) =>
       s.hexVertices[hexIndex].some((v) => p.settlements.includes(v) || p.cities.includes(v))
     );
-    if (victims.length) {
-      const victim = victims[Math.floor(this.rng() * victims.length)];
-      const cards = Object.keys(victim.resources).filter((k) => victim.resources[k] > 0);
-      if (cards.length) {
-        const card = cards[Math.floor(this.rng() * cards.length)];
-        victim.resources[card]--;
-        const me = this._player(playerId);
-        this._grant(me, card, 1);
-        if (me.resources[card] > CAP) this._discardTo(me, CAP);
-      }
-    }
-    return s;
+    if (!victims.length) return;
+    const victim = victims[Math.floor(this.rng() * victims.length)];
+    const cards = Object.keys(victim.resources).filter((k) => victim.resources[k] > 0);
+    if (!cards.length) return;
+    const card = cards[Math.floor(this.rng() * cards.length)];
+    victim.resources[card]--;
+    const me = this._player(playerId);
+    this._grant(me, card, 1);
+    if (me.resources[card] > CAP) this._discardTo(me, CAP);
   }
 
   build(playerId, kind, cell) {
@@ -416,19 +495,26 @@ export class Game {
         0
       );
       if (here >= 2) throw new Error('vertex full (max 2 settlements)');
-      // Not adjacent to any owned vertex.
+      // Not adjacent to any owned vertex (distance rule: every settlement /
+      // city is at least one full vertex away).
       const near = (s.vertexAdj[v] || []).some((u) =>
         s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u))
       );
       if (near) throw new Error('settlement too close to an existing one');
+      // Post-draft road rule: a built settlement must sit on a corner that
+      // touches at least one of the player's own roads.
+      if (!this._vertexHasRoad(p, v))
+        throw new Error('a settlement needs one of your roads on that corner');
       pay(p.resources, cost);
       p.settlements.push(v);
+      this._logEvent(p, 'built a settlement');
     } else if (kind === 'city') {
       const v = cell;
       if (!p.settlements.includes(v)) throw new Error('no settlement to upgrade');
       pay(p.resources, cost);
       p.settlements = p.settlements.filter((x) => x !== v);
       p.cities.push(v);
+      this._logEvent(p, 'upgraded a settlement to a city');
     } else if (kind === 'road') {
       const e = cell;
       if (!Number.isInteger(e) || e < 0 || e >= s.edges.length) throw new Error('bad edge');
@@ -439,11 +525,108 @@ export class Game {
       if (!owned) throw new Error('road needs an owned endpoint');
       pay(p.resources, cost);
       p.roads.push(e);
+      this._logEvent(p, 'built a road');
     } else if (kind === 'knight') {
       pay(p.resources, cost);
       p.army += 1;
+      this._logEvent(p, 'built a knight (army ' + p.army + ')');
     } else {
       throw new Error('unknown build kind: ' + kind);
+    }
+    return p;
+  }
+
+  // A corner the player can build a settlement on must touch one of their
+  // own roads (post-draft rule; draft placement is exempt — see
+  // _placementRoadLegal for the phase-specific road rules).
+  _vertexHasRoad(p, v) {
+    const s = this.state;
+    for (const e of p.roads) {
+      const ed = s.edges[e];
+      if (ed.a === v || ed.b === v) return true;
+    }
+    return false;
+  }
+  // Free road from a roadBuilder card: unowned edge free-touching one of the
+  // player's own settlements/cities (NOT subject to the draft road rule —
+  // dev cards can only be played in the normal phase).
+  _roadBuilderLegal(p, e) {
+    const s = this.state;
+    if (!Number.isInteger(e) || e < 0 || e >= s.edges.length) return false;
+    if (s.players.some((q) => q.roads.includes(e))) return false;
+    const ed = s.edges[e];
+    return (
+      p.settlements.includes(ed.a) || p.cities.includes(ed.a) ||
+      p.settlements.includes(ed.b) || p.cities.includes(ed.b)
+    );
+  }
+
+  // ---- development cards ----------------------------------------------------
+  // Bank trade: 1 sheep + 1 ore + 1 peanut for the top card of state.devDeck
+  // into the buyer's hidden hand (player.devCards).
+  buyDevCard(playerId) {
+    const s = this.state;
+    this._assertTurn(playerId);
+    if (!s.rolled) throw new Error('must roll before trading');
+    if (!s.devDeck.length) throw new Error('the dev-card deck is empty');
+    const p = this._player(playerId);
+    if (!hasAll(p.resources, DEV_COST)) throw new Error('not enough resources for a dev card');
+    pay(p.resources, DEV_COST);
+    p.devCards = p.devCards || [];
+    p.devCards.push(s.devDeck.shift());
+    this._logEvent(p, 'bought a dev card');
+    return p;
+  }
+  // Play one dev card from the hidden hand (one per turn, after the robber
+  // is resolved). `payload` may carry {hex} (knight robber move) /
+  // {cell} (roadBuilder edge) / {resource} (yearOfPlenty).
+  playDevCard(playerId, card, payload = {}) {
+    const s = this.state;
+    this._assertTurn(playerId);
+    if (!s.rolled) throw new Error('must roll before playing a dev card');
+    if (s.robberPending) throw new Error('move the robber before playing a dev card');
+    if (s.devPlayed) throw new Error('one dev card per turn');
+    const p = this._player(playerId);
+    p.devCards = p.devCards || [];
+    const i = p.devCards.indexOf(card);
+    if (i < 0) throw new Error('you do not hold that dev card');
+    p.devCards.splice(i, 1);
+    s.devPlayed = true;
+    switch (card) {
+      case 'knight':
+        p.army += 1;
+        // The knight may move the robber (+ steal) to a chosen hex; this is a
+        // knight move, not a 7-roll, so there is no discard step.
+        if (payload.hex != null) {
+          if (!Number.isInteger(payload.hex) || payload.hex < 0 || payload.hex >= s.hexes.length)
+            throw new Error('invalid hex');
+          if (payload.hex === s.robberHex) throw new Error('the robber is already there');
+          s.robberHex = payload.hex;
+          this._stealFromHex(payload.hex, playerId);
+          const entry = s.log[s.log.length - 1];
+          if (entry) entry.robber = { hex: payload.hex, movedBy: p.id };
+        }
+        this._logEvent(p, 'played a knight (army ' + p.army + ')');
+        break;
+      case 'roadBuilder':
+        if (!this._roadBuilderLegal(p, payload.cell))
+          throw new Error('illegal edge for the road builder');
+        p.roads.push(payload.cell);
+        this._logEvent(p, 'built a free road (road builder)');
+        break;
+      case 'yearOfPlenty':
+        if (!RES.includes(payload.resource))
+          throw new Error('name a resource for the year of plenty');
+        this._grant(p, payload.resource, 2);
+        this._discardTo(p, CAP);
+        this._logEvent(p, 'played year of plenty (+2 ' + payload.resource + ')');
+        break;
+      case 'vp':
+        p.vpCards = (p.vpCards || 0) + 1;
+        this._logEvent(p, 'played a victory-point card');
+        break;
+      default:
+        throw new Error('unknown dev card: ' + card);
     }
     return p;
   }
@@ -487,6 +670,7 @@ export class Game {
     pay(p.resources, { [A]: amt });
     this._grant(p, B, 1); // _grant both adds the card and records it in stats
     this._discardTo(p, CAP);
+    this._logEvent(p, 'traded ' + amt + ' ' + A + ' for 1 ' + B);
     return p;
   }
 
@@ -530,6 +714,7 @@ export class Game {
     s.turnCount++;
     s.rolled = false;
     s.robberPending = false;
+    s.devPlayed = false;
     s.lastRoll = null;
     this._recomputeBonuses();
     this.checkWin();
@@ -586,11 +771,15 @@ export class Game {
     } else {
       s.longestRoad = { player: null, length: maxLR };
     }
-    // Largest army (>= 3 knights).
-    const armies = s.players.map((p) => p.army);
+    // Largest army (>= 3 knights). The EFFECTIVE army counts knights played
+    // (p.army) plus knight cards still HELD in the dev-card hand (they count
+    // while held; playing one moves it from hand to army, total unchanged).
+    const effArmy = (p) =>
+      p.army + (p.devCards || []).filter((c) => c === 'knight').length;
+    const armies = s.players.map(effArmy);
     const maxArmy = Math.max(...armies, 0);
     if (maxArmy >= 3) {
-      const holders = s.players.filter((p) => p.army === maxArmy).map((p) => p.id);
+      const holders = s.players.filter((p) => effArmy(p) === maxArmy).map((p) => p.id);
       if (holders.length === 1) s.largestArmy = { player: holders[0], size: maxArmy };
       else if (s.largestArmy.player && holders.includes(s.largestArmy.player)) {
         s.largestArmy = { player: s.largestArmy.player, size: maxArmy };
@@ -605,7 +794,7 @@ export class Game {
     const i = this._playerIndex(playerId);
     if (i < 0) return 0;
     const p = s.players[i];
-    let sc = p.settlements.length * 1 + p.cities.length * 2;
+    let sc = p.settlements.length * 1 + p.cities.length * 2 + (p.vpCards || 0);
     if (s.longestRoad.player === p.id) sc += 2;
     if (s.largestArmy.player === p.id) sc += 2;
     return sc;
@@ -636,6 +825,13 @@ export class Game {
     const got = this.state.stats.resReceived[p.id];
     if (got) got[resource] = (got[resource] || 0) + n;
   }
+  // Append a short event string to the current roll's log entry (a no-op
+  // before the first roll — every loggable action happens after one).
+  _logEvent(p, msg) {
+    const s = this.state;
+    const entry = s.log[s.log.length - 1];
+    if (entry) entry.events.push(p.name + ' ' + msg);
+  }
   // Deterministic auto-discard down to `cap`, removing from the largest pile.
   _discardTo(p, cap) {
     while (countCards(p.resources) > cap) {
@@ -657,20 +853,22 @@ export class Game {
     const out = [];
     if (s.winner) return out;
     if (this._playerIndex(playerId) !== s.turn) return out;
-    // During opening placement the only legal actions are the placement ones
-    // (each candidate carries `ok` so callers can filter to the legal subset).
+    // During opening placement the only legal actions are the LEGAL
+    // placement candidates (filtered — each still carries `ok: true` for
+    // callers that filter on it). Draft road rule applied: road #1 (round 1)
+    // must touch the player's SECOND (most recent) settlement, road #2 the
+    // FIRST.
     if (s.placement) {
       const p = this._player(playerId);
       if (s.placement.piece === 'settlement') {
         for (let v = 0; v < s.vertices.length; v++) {
-          // ok mirrors placeSettlement exactly: the spot must be legal AND
-          // the player must not already have a building on this corner.
           const own = p.settlements.includes(v) || p.cities.includes(v);
-          out.push({ type: 'placeSettlement', cell: v, ok: !own && this._placementSettlementLegal(v) });
+          if (!own && this._placementSettlementLegal(v))
+            out.push({ type: 'placeSettlement', cell: v, ok: true });
         }
       } else {
         for (let e = 0; e < s.edges.length; e++)
-          out.push({ type: 'placeRoad', cell: e, ok: this._placementRoadLegal(p, e) });
+          if (this._placementRoadLegal(p, e)) out.push({ type: 'placeRoad', cell: e, ok: true });
       }
       return out;
     }
@@ -694,6 +892,8 @@ export class Game {
                 if (out.length > 200) break;
               }
             } else if (kind === 'settlement') {
+              // Post-draft rule: needs at least one of the player's roads on
+              // the corner (and the existing occupancy / distance checks).
               for (let v = 0; v < s.vertices.length; v++) {
                 if (!s.vertexAdj[v]) continue;
                 const here = s.players.reduce(
@@ -703,19 +903,50 @@ export class Game {
                 const near = (s.vertexAdj[v] || []).some((u) =>
                   s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u))
                 );
-                if (here < 2 && !near) out.push({ type: 'build', kind, cell: v });
+                if (here < 2 && !near && this._vertexHasRoad(p, v))
+                  out.push({ type: 'build', kind, cell: v });
               }
             } else if (kind === 'city') {
               for (const v of p.settlements) out.push({ type: 'build', kind, cell: v });
             }
           }
         }
-        // Simple bank trade affordances (base named trade).
+        // Dev cards: buy one from the bank (fixed DEV_COST), or play a held
+        // one (one per turn, and only once the robber is resolved).
+        if (s.devDeck.length && hasAll(p.resources, DEV_COST))
+          out.push({ type: 'buy', offer: { ...DEV_COST }, demand: { DEV: 1 } });
+        if (!s.devPlayed) {
+          for (const card of p.devCards || []) {
+            if (card === 'knight') {
+              out.push({ type: 'playDevCard', card }); // army only, no robber move
+              for (let h = 0; h < s.hexes.length; h++)
+                if (h !== s.robberHex) out.push({ type: 'playDevCard', card, hex: h });
+            } else if (card === 'roadBuilder') {
+              for (let e = 0; e < s.edges.length; e++)
+                if (this._roadBuilderLegal(p, e)) out.push({ type: 'playDevCard', card, cell: e });
+            } else if (card === 'yearOfPlenty') {
+              for (const res of RES) out.push({ type: 'playDevCard', card, resource: res });
+            } else {
+              out.push({ type: 'playDevCard', card });
+            }
+          }
+        }
+        // Bank trade affordances: the base 4:1 always; better rates only via
+        // a port the player controls (settlement/city ON the port hex) —
+        // 3:1 from a generic any port, 2:1 from a 2:1 port of resource A.
+        const anyPort = this._controlsPort(playerId, (pt) => pt.kind === 'any');
         for (const B of RES) {
           for (const A of RES) {
             if (A === B) continue;
-            if ((p.resources[A] || 0) >= this.mods.tradeRatio) {
-              out.push({ type: 'buy', offer: { [A]: this.mods.tradeRatio }, demand: { [B]: 1 } });
+            const ratios = [this.mods.tradeRatio];
+            if (anyPort) ratios.push(3);
+            if (
+              this._controlsPort(playerId, (pt) => pt.kind === 'ratio' && pt.resource === A)
+            )
+              ratios.push(2);
+            for (const r of [...new Set(ratios)].sort((x, y) => x - y)) {
+              if ((p.resources[A] || 0) >= r)
+                out.push({ type: 'buy', offer: { [A]: r }, demand: { [B]: 1 } });
             }
           }
         }

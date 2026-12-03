@@ -18,6 +18,15 @@
 //                                            | {type:'placeSettlement',cell}
 //                                            | {type:'placeRoad',cell});
 //                                            ignored if it's not your turn
+//   session.send({type:'chat', text})  void  room chat: trimmed, max 200
+//                                            chars (longer -> {type:'error',
+//                                            error:'bad-message'}). localSession
+//                                            echoes it back with from = your
+//                                            name; netSession forwards it to
+//                                            the server (which broadcasts
+//                                            {type:'chat'} to the room). Not a
+//                                            game action — sent regardless of
+//                                            whose turn it is.
 //   session.on(cb)         () -> unsub       subscribe to messages. `cb(msg)`
 //                                           receives exactly the shapes the WS
 //                                           protocol sends:
@@ -29,6 +38,15 @@
 //                                            'turn' | 'placement')
 //                                           { type:'pause' } | { type:'resume' } |
 //                                           { type:'abandon' }
+//                                           { type:'chat', from, text, ts }  room
+//                                            chat (ts = epoch ms). EPHEMERAL —
+//                                            not stored anywhere; a re-joiner
+//                                            / late subscriber gets no history.
+//   session.on('chat', cb) () -> unsub       overload: `cb(msg)` fires only
+//                                           for {type:'chat'} messages
+//                                           (msg = {type, from, text, ts}).
+//                                           Same for any other message type
+//                                           (on('state', cb), ...).
 //   session.pause()        void              freeze timers + bot turns (host)
 //   session.resume()       void              unfreeze (host)
 //   session.abandon()      void              end for everyone; the UI then
@@ -263,12 +281,29 @@ export function localSession(config) {
     }, delay);
   }
 
-  function send(action) {
-    if (destroyed || paused || game.state.winner) return;
+  function send(payload) {
+    if (destroyed) return;
+    // Chat is not a game action: echo it locally (a local session IS the
+    // room, so you are the only listener). Trimmed, max 200 chars; a
+    // longer message gets {type:'error', error:'bad-message'} (mirrors the
+    // server's cap) and is not echoed. Works while paused; a finished game
+    // is not live, so chat is ignored then.
+    if (payload && payload.type === 'chat') {
+      const raw = String(payload.text == null ? '' : payload.text).trim();
+      if (!raw) return;
+      if (raw.length > 200) {
+        emit({ type: 'error', error: 'bad-message' });
+        return;
+      }
+      const me = game.state.players.find((p) => p.id === you);
+      emit({ type: 'chat', from: me ? me.name : 'You', text: raw, ts: Date.now() });
+      return;
+    }
+    if (paused || game.state.winner) return;
     const s = game.state;
     if (s.players[s.turn].id !== you) return; // only your own actions
     try {
-      game.applyAction(action);
+      game.applyAction(payload);
     } catch (e) {
       // Bad action from the UI — report, never crash; the turn is still yours.
       emit({ type: 'error', error: e.message });
@@ -282,15 +317,26 @@ export function localSession(config) {
     }
   }
 
-  function on(cb) {
-    listeners.add(cb);
-    // A late subscriber gets the current state immediately (same as a WS
-    // reconnect: `{type:'join'}` answers with the full state) — plus any
-    // live countdown, so a re-mounted UI keeps the clock.
-    if (!destroyed) emit({ type: 'state', state: game.state });
-    if (count) emit({ type: 'timer', until: count.until, kind: game.state.placement ? 'placement' : 'turn' });
-    if (game.state.winner) emit({ type: 'end' });
-    return () => listeners.delete(cb);
+  function on(sub, cb) {
+    if (typeof sub === 'function') {
+      // Existing contract: on(cb) — subscribe to ALL messages.
+      listeners.add(sub);
+      // A late subscriber gets the current state immediately (same as a WS
+      // reconnect: `{type:'join'}` answers with the full state) — plus any
+      // live countdown, so a re-mounted UI keeps the clock. Chat is
+      // ephemeral: no catch-up for it.
+      if (!destroyed) emit({ type: 'state', state: game.state });
+      if (count) emit({ type: 'timer', until: count.until, kind: game.state.placement ? 'placement' : 'turn' });
+      if (game.state.winner) emit({ type: 'end' });
+      return () => listeners.delete(sub);
+    }
+    // Event-name overload: on('chat', ({from, text, ts}) => ...) — `cb`
+    // receives the matching message (chat: {type:'chat', from, text, ts}).
+    const fn = (m) => {
+      if (m && m.type === sub) cb(m);
+    };
+    listeners.add(fn);
+    return () => listeners.delete(fn);
   }
 
   // ---- pause / resume / abandon (mirrors the server's room methods) ----------
@@ -338,6 +384,9 @@ export function localSession(config) {
   const session = {
     you,
     botIds,
+    get destroyed() {
+      return destroyed;
+    },
     send,
     on,
     pause,

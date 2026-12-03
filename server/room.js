@@ -32,6 +32,8 @@ import { clampTimers } from '../web/game/mods.js';
 
 export const MAX_PLAYERS = 4;
 export const BOT_DELAY_MS = 1200;
+export const MAX_CHAT_LEN = 200; // chat text cap (after trim)
+export const LOG_CAP = 100; // state.log entries kept in a broadcast (engine caps its own copy too)
 const PALETTE = ['#e0392b', '#2b6ce0', '#3aa03a', '#e0b42b', '#8e44ad', '#e67e22', '#16a085'];
 
 export class Room {
@@ -135,6 +137,18 @@ export class Room {
     const startRes = { ...this.game.mods.startResources };
     if (this.game.mods.extraPeanuts) startRes.PEANUTS = (startRes.PEANUTS || 0) + 3;
     for (const k of Object.keys(startRes)) p.resources[k] = startRes[k] || 0;
+    // Forward-compat: mirror any player field the engine adds (e.g. devCards
+    // / vpCards for card phases) from the host player, so the joiner's
+    // object matches the shape engine code expects — fresh values, not the
+    // host's. The fields above keep their own start-of-game values.
+    const mirror = s.players[0];
+    if (mirror) {
+      for (const k of Object.keys(mirror)) {
+        if (k in p) continue;
+        const v = mirror[k];
+        p[k] = Array.isArray(v) ? [] : v && typeof v === 'object' ? {} : typeof v === 'number' ? 0 : null;
+      }
+    }
     s.players.push(p);
     this.humans.push({ id, name: p.name });
     this._giveOpening(p);
@@ -205,6 +219,18 @@ export class Room {
     for (const so of sockets) if (so.readyState === 1) so.send(data);
   }
 
+  /** Plain-JSON snapshot of the state for broadcast: `state.log` (the
+   *  engine's per-roll log entries `{n, roll, gain, robber, events}`) is
+   *  trimmed to `LOG_CAP` here as defense-in-depth — the engine caps its
+   *  own copy, and this keeps a hand-edited or bloated array from ever
+   *  reaching a client. Everything else rides through verbatim (new
+   *  engine fields like devCards/vpCards round-trip untouched). */
+  stateSnapshot() {
+    const s = this.game.state;
+    if (Array.isArray(s.log) && s.log.length > LOG_CAP) s.log.length = LOG_CAP;
+    return s;
+  }
+
   // ---- actions -------------------------------------------------------------------
   /** Apply one engine action for `playerId`'s turn. Returns true only if it
    *  was their turn AND the action was legal (the engine throws otherwise —
@@ -238,7 +264,7 @@ export class Room {
    *  has no attached socket. */
   afterAction() {
     const s = this.game.state;
-    this.broadcast({ type: 'state', state: s });
+    this.broadcast({ type: 'state', state: this.stateSnapshot() });
     if (s.winner) {
       this.over = true;
       this._clearBotTimer();
@@ -251,6 +277,28 @@ export class Room {
     // Human's turn: if they have no attached socket, the room simply waits —
     // the client reconnects and re-joins by name (full state is on the reply).
     this._armTimer();
+  }
+
+  // ---- chat ---------------------------------------------------------------------
+  /** Ephemeral room chat. Trims `text`, caps it at `MAX_CHAT_LEN` (a
+   *  longer message is rejected with a `bad-message` error to the sender
+   *  and NOT broadcast); only a SEATED player (in `state.players`, not a
+   *  bot) of a LIVE room (not over/abandoned) can chat. Broadcasts
+   *  `{type:'chat', from: <player name>, text, ts: <epoch ms>}` to every
+   *  attached socket — the sender included. Chat is NOT stored in the
+   *  state: a re-joiner gets no history. */
+  handleChat(playerId, text, socket) {
+    const raw = String(text == null ? '' : text).trim();
+    if (!raw) return false; // nothing to say — ignore quietly
+    if (raw.length > MAX_CHAT_LEN) {
+      this._sendError(socket ? [socket] : [], 'bad-message'); // oversized — rejected
+      return false;
+    }
+    if (this.over) return false; // live rooms only
+    const p = this.game.state.players.find((q) => q.id === playerId);
+    if (!p || this.botSpecs.has(playerId)) return false; // seated humans only
+    this.broadcast({ type: 'chat', from: p.name, text: raw, ts: Date.now() });
+    return true;
   }
 
   // ---- bots ------------------------------------------------------------------------

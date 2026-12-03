@@ -559,3 +559,98 @@ body.rules-open { overflow: hidden; }
   .stats-table th, .stats-table td { padding: 3px 4px; font-size: 12px; }
   .roll-bars { gap: 2px; height: 52px; }
 }
+
+/* ---- UI pass: hand, dev cards, chat, log, port icons, mobile tabs ---------------- */
+/* the port markers are decoration (the hex itself stays the click target) */
+.port { pointer-events: none; }
+/* the 2:1 / 3:1 ratio label sits just below the port circle (outside it, so
+   it doesn't fight the resource icon) — ink on the water, cream knockout */
+.port-label-out {
+  font-size: 0.2px; text-anchor: middle; dominant-baseline: central;
+  fill: var(--ink); font-weight: 700;
+  paint-order: stroke; stroke: #fff9ee; stroke-width: 0.05px;
+}
+
+/* the hand card: resource tiles reuse .reserves; the dev-card fan below it */
+.dev-fan { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.dev-fan:empty { margin-top: 0; }
+.dev-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  background: #fff; border: 1.5px solid var(--line); border-radius: 999px;
+  padding: 3px 10px 3px 6px; font-size: 12px; cursor: pointer; color: var(--ink);
+  font-family: inherit;
+  transition: border-color 0.12s, background 0.12s, transform 0.06s;
+}
+.dev-chip:hover:not(:disabled) { border-color: var(--tan); background: #fdf3dd; }
+.dev-chip:active:not(:disabled) { transform: translateY(1px); }
+.dev-chip:disabled { opacity: 0.4; cursor: not-allowed; }
+.dev-chip b {
+  background: var(--tan); color: #fff; border-radius: 999px;
+  padding: 0 6px; font-size: 11px; line-height: 16px;
+}
+.dev-chip svg { flex: none; }
+.dev-empty { margin-top: 8px; }
+/* other players' hidden dev-card count (the only thing we're allowed to show) */
+.dev-count {
+  display: inline-block; background: #fdf3dd; border: 1px solid var(--line);
+  border-radius: 999px; padding: 0 7px; font-size: 11px; color: var(--ink-soft);
+}
+/* dev-card play sub-panel buttons */
+.sub-btn { padding: 5px 10px; font-size: 13px; }
+.sub-cancel { color: var(--ink-soft); }
+.ab-hint { font-weight: 600; }
+
+/* chat panel */
+#chat-card .chat-list {
+  max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+  margin-bottom: 10px;
+}
+.chat-line { font-size: 13px; line-height: 1.4; }
+.chat-line .chat-who { font-weight: 700; margin-right: 4px; }
+.chat-line.chat-mine { background: #fdf6e7; border-radius: 8px; padding: 3px 8px; }
+.chat-line.chat-mine .chat-who { color: var(--accent); }
+.chat-empty { margin: 0; }
+.chat-form { display: flex; gap: 8px; }
+.chat-form .input { flex: 1; min-width: 0; }
+
+/* game log panel (newest roll first) */
+#log-card .log-list { max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+.log-line {
+  border: 1px solid var(--line); border-radius: 10px; background: #fff;
+  padding: 6px 9px; font-size: 12px; line-height: 1.45;
+}
+.log-roll { font-weight: 700; }
+.log-gain { color: var(--ink-soft); }
+.log-sub { color: var(--ink-soft); font-size: 11px; margin-top: 2px; }
+.log-robber { color: var(--accent); font-weight: 600; }
+.log-empty { margin: 0; }
+
+/* mobile: hand / chat / log become bottom sheets behind a fixed tab strip;
+   desktop keeps the right-panel flow (.m-panel is display:contents there) */
+.m-tabs { display: none; }
+.m-panel { display: contents; }
+@media (max-width: 640px) {
+  .m-tabs {
+    display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 60;
+    background: var(--panel); border-top: 1px solid var(--line);
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); gap: 6px;
+  }
+  .m-tab {
+    flex: 1; border: 1px solid var(--line); border-radius: 10px; background: var(--cream-deep);
+    color: var(--ink); font-size: 13px; font-weight: 600; padding: 9px 4px; cursor: pointer;
+    font-family: inherit;
+  }
+  .m-tab.m-active { background: var(--tan); border-color: var(--tan-deep); color: #fff; }
+  #hand-panel, #chat-card, #log-card { display: none; }
+  #hand-panel.m-open, #chat-card.m-open, #log-card.m-open {
+    display: block; position: fixed; left: 0; right: 0; bottom: 56px; z-index: 55;
+    max-height: 45vh; overflow-y: auto;
+    background: var(--panel); border: 1px solid var(--line); border-bottom: none;
+    border-radius: 14px 14px 0 0; box-shadow: 0 -8px 24px rgba(74, 47, 29, 0.3);
+    padding: 12px 12px calc(12px + env(safe-area-inset-bottom));
+  }
+  #hand-panel.m-open > .card { margin-bottom: 12px; }
+  #hand-panel.m-open > .card:last-child { margin-bottom: 0; }
+  /* keep the toast clear of the tab strip */
+  #toast { bottom: 110px; }
+}

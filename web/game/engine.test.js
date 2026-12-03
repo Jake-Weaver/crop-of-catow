@@ -7,7 +7,7 @@ import {
   ARCHETYPES,
   NUMBER_BAG_SPEC,
 } from './maps.js';
-import { Game } from './engine.js';
+import { Game, LOG_CAP, DEV_CARDS, DEV_COST } from './engine.js';
 import { listPresets } from './mods.js';
 import { newBot, choosePlacement } from './bots.js';
 
@@ -27,9 +27,10 @@ const P3 = [
 
 // A deterministic RNG that yields a 7 (3 + 4) TWICE in a row (the first roll
 // of the game is re-rolled if it is a 7, so a 7-pending test needs two 7s),
-// then anything. 0.4 -> die 3, 0.55 -> die 4.
+// then anything. 0.4 -> die 3, 0.55 -> die 4. start() shuffles the 25-card
+// dev deck first (24 RNG values), so the dice values are padded.
 function rngThatRollsSeven() {
-  const seq = [0.4, 0.55, 0.4, 0.55];
+  const seq = [...Array(24).fill(0.5), 0.4, 0.55, 0.4, 0.55];
   let i = 0;
   return () => (i < seq.length ? seq[i++] : 0.1);
 }
@@ -67,7 +68,8 @@ test('determinism: same seed+archetype -> deep-equal board', () => {
   );
 });
 
-// 2. Archetype profiles (desert + port counts).
+// 2. Archetype profiles (desert + port counts). Ports are now the universal
+// 7 for every archetype (one 2:1 per resource + two generic 3:1s).
 test('archetype profiles', () => {
   const std = generateBoard(7, 'standard');
   const long = generateBoard(7, 'long-coast');
@@ -75,10 +77,10 @@ test('archetype profiles', () => {
   const deserts = (b) => b.hexes.filter((h) => h.resource === 'DESERT').length;
   const ports = (b) => b.hexes.filter((h) => h.ports.length).length;
   assert.strictEqual(deserts(std), 1);
-  assert.strictEqual(ports(std), 4);
-  assert.strictEqual(ports(long), 5);
+  assert.strictEqual(ports(std), 7, 'standard has the universal 7 ports');
+  assert.strictEqual(ports(long), 7, 'long-coast has the universal 7 ports');
   assert.ok(deserts(desert) >= 2 && deserts(desert) <= 3, 'desert-heavy desert count');
-  assert.strictEqual(ports(desert), 3);
+  assert.strictEqual(ports(desert), 7, 'desert-heavy has the universal 7 ports');
 });
 
 // 2b. New archetypes (river, dense): valid 19-hex boards with a subset of the
@@ -99,39 +101,90 @@ test('new archetypes: river + dense are valid and deterministic', () => {
     for (const n of Object.keys(NUMBER_BAG_SPEC)) {
       assert.ok((counts[n] || 0) <= NUMBER_BAG_SPEC[n], arch + ' has more ' + n + 's than the bag allows');
     }
-    // Ports: every ported hex has exactly one port entry; count matches the profile.
+    // Ports: the universal 7 (dedicated test below) — every ported hex has
+    // exactly one port entry and the ports list matches.
     const portHexes = board.hexes.filter((h) => h.ports.length);
     for (const h of portHexes) assert.strictEqual(h.ports.length, 1, arch + ' hex with >1 port');
     assert.strictEqual(board.ports.length, portHexes.length, arch + ' ports list mismatch');
+    assert.strictEqual(portHexes.length, 7, arch + ' has exactly 7 ports');
   }
 });
 
-// 2c. New archetype profiles (desert + port counts + flavors).
+// 2c. Archetype flavors (river: one desert; dense: no desert, weighted
+// 4 ore / 4 peanuts). Port counts follow the universal 7-port rule.
 test('new archetype profiles (river, dense)', () => {
-  const anyPorts = (b) => b.hexes.filter((h) => h.ports.some((p) => p.kind === 'any')).length;
   const deserts = (b) => b.hexes.filter((h) => h.resource === 'DESERT').length;
-  const portCount = (b) => b.hexes.filter((h) => h.ports.length).length;
   const river = generateBoard(99, 'river');
   const dense = generateBoard(99, 'dense');
   assert.strictEqual(deserts(river), 1, 'river keeps the classic single desert');
-  assert.strictEqual(portCount(river), 6, 'river has 6 ports');
-  assert.strictEqual(anyPorts(river), 3, 'river has three 3:1-any ports');
-  // Cluster flavor: two of river's 3:1-any ports sit on spatially adjacent hexes.
-  const anyHexes = river.hexes.filter((h) => h.ports.some((p) => p.kind === 'any')).map((h) => h.index);
-  const cellAt = (i) => river.hexes[i];
-  const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, -1], [-1, 1]];
-  const adjacent = (i, j) =>
-    DIRS.some(([dr, dq]) => cellAt(i).r + dr === cellAt(j).r && cellAt(i).q + dq === cellAt(j).q);
-  assert.ok(
-    anyHexes.some((i) => anyHexes.some((j) => i !== j && adjacent(i, j))),
-    'river any-ports are clustered (at least two adjacent)'
-  );
   assert.strictEqual(deserts(dense), 0, 'dense island has no desert');
-  assert.strictEqual(portCount(dense), 5, 'dense island has 5 ports');
-  const ore = dense.hexes.filter((h) => h.resource === 'ORE').length;
-  const peanuts = dense.hexes.filter((h) => h.resource === 'PEANUTS').length;
-  assert.strictEqual(ore, 4, 'dense has the weighted 4 ore');
-  assert.strictEqual(peanuts, 4, 'dense has the weighted 4 peanuts');
+  assert.strictEqual(dense.hexes.filter((h) => h.resource === 'ORE').length, 4, 'dense has the weighted 4 ore');
+  assert.strictEqual(dense.hexes.filter((h) => h.resource === 'PEANUTS').length, 4, 'dense has the weighted 4 peanuts');
+});
+
+// 2d. Universal 7-port rule (every archetype, every seed): exactly 7 ports =
+// one 2:1 port per resource (all five, each exactly once) + two generic 3:1s,
+// all on coastal slots, deterministic per seed.
+test('every board: 7 ports (five 2:1s + two 3:1s) on coastal slots', () => {
+  const RES5 = ['SHEEP', 'BRICK', 'WOOD', 'PEANUTS', 'ORE'];
+  const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, -1], [-1, 1]];
+  for (const arch of ARCHETYPES) {
+    for (const seed of [3, 1234]) {
+      const b = generateBoard(seed, arch);
+      const portHexes = b.hexes.filter((h) => h.ports.length);
+      assert.strictEqual(portHexes.length, 7, arch + ': exactly 7 ports');
+      assert.strictEqual(b.ports.length, 7, arch + ': ports list has 7');
+      const ratio = {};
+      let any = 0;
+      for (const h of portHexes) {
+        assert.strictEqual(h.ports.length, 1, arch + ': one port per hex');
+        for (const pt of h.ports) {
+          if (pt.kind === 'any') any++;
+          else ratio[pt.resource] = (ratio[pt.resource] || 0) + 1;
+        }
+        // coastal = fewer than 6 of the 19 board cells as neighbors
+        const nb = b.hexes.filter(
+          (o) => o.index !== h.index && DIRS.some(([dr, dq]) => o.r + dr === h.r && o.q + dq === h.q)
+        ).length;
+        assert.ok(nb < 6, arch + ': a port sits on a coastal slot');
+      }
+      assert.strictEqual(any, 2, arch + ': two generic 3:1 ports');
+      for (const r of RES5)
+        assert.strictEqual(ratio[r], 1, arch + ': 2:1 port for ' + r + ' exactly once');
+      assert.strictEqual(
+        JSON.stringify(b),
+        JSON.stringify(generateBoard(seed, arch)),
+        arch + ' deterministic per seed'
+      );
+    }
+  }
+  // Different seeds scatter the ports.
+  assert.notStrictEqual(
+    JSON.stringify(generateBoard(3, 'random').ports),
+    JSON.stringify(generateBoard(4, 'random').ports),
+    'different seeds -> different port placement'
+  );
+});
+
+// 2e. The `random` archetype (default): the full 19-hex multiset shuffled onto
+// the 19 positions, exactly one desert on a random (seeded) spot; number
+// tokens come from the same per-game random bag. Deterministic per seed.
+test('random archetype: full multiset, one desert, seeded determinism', () => {
+  const count = (b, res) => b.hexes.filter((h) => h.resource === res).length;
+  const b = generateBoard(1234, 'random');
+  assert.strictEqual(count(b, 'SHEEP'), 4, '4 pasture');
+  assert.strictEqual(count(b, 'BRICK'), 3, '3 hills');
+  assert.strictEqual(count(b, 'WOOD'), 4, '4 forest');
+  assert.strictEqual(count(b, 'PEANUTS'), 4, '4 fields');
+  assert.strictEqual(count(b, 'ORE'), 3, '3 mountains');
+  assert.strictEqual(count(b, 'DESERT'), 1, 'exactly one desert');
+  assert.strictEqual(JSON.stringify(b), JSON.stringify(generateBoard(1234, 'random')), 'deterministic per seed');
+  assert.notStrictEqual(
+    JSON.stringify(generateBoard(1234, 'random')),
+    JSON.stringify(generateBoard(1235, 'random')),
+    'different seeds give different layouts'
+  );
+  assert.strictEqual(ARCHETYPES[0], 'random', 'random is the default (first) archetype');
 });
 
 // 3. 3-player game: opening placement, then roll/build/trade deductions.
@@ -156,13 +209,48 @@ test('3-player: placement then roll/build/trade deductions', () => {
     assert.strictEqual(p.settlements.length, 2, 'two opening settlements');
     assert.strictEqual(p.roads.length, 2, 'two opening roads');
   }
-  // Roll for player a (turn 0), resolve robber if needed, then build a settlement.
+  // Roll for player a (turn 0), resolve robber if needed, then build a
+  // settlement. Post-draft rule: the corner must touch one of a's roads —
+  // right after the draft a's roads sit on its own two settlements, so keep
+  // extending roads until a free, non-adjacent corner with a road exists.
   g.applyAction({ type: 'roll' });
   if (s.robberPending) g.applyAction({ type: 'moveRobber', hex: s.robberHex });
   const a = s.players[0];
-  a.resources = { SHEEP: 1, ORE: 1, WOOD: 1, PEANUTS: 1 };
-  const settle = g.legalActions('a').find((x) => x.type === 'build' && x.kind === 'settlement');
-  assert.ok(settle, 'a legal settlement exists');
+  const openCorner = () =>
+    s.vertices.findIndex((vt) => {
+      const w = vt.id;
+      const here = s.players.reduce(
+        (n, q) => n + (q.settlements.includes(w) ? 1 : 0) + (q.cities.includes(w) ? 1 : 0),
+        0
+      );
+      const near = (s.vertexAdj[w] || []).some(
+        (x) => s.players.some((q) => q.settlements.includes(x) || q.cities.includes(x))
+      );
+      return here < 2 && !near;
+    });
+  let settle = null;
+  for (let i = 0; i < 24 && !settle; i++) {
+    a.resources = { SHEEP: 1, ORE: 2, WOOD: 2, PEANUTS: 1 }; // covers both costs
+    settle = g.legalActions('a').find((x) => x.type === 'build' && x.kind === 'settlement');
+    if (settle) break;
+    const ext = g.legalActions('a').find((x) => x.type === 'build' && x.kind === 'road');
+    if (ext) {
+      g.applyAction({ type: 'build', kind: 'road', cell: ext.cell });
+      continue;
+    }
+    // a's road network is saturated around the clustered draft settlements:
+    // attach a test-only road to a free, distant corner (the applier checks
+    // the corner has an own road, not road connectivity), which opens it.
+    const open = openCorner();
+    assert.ok(open >= 0, 'a free, distant corner exists');
+    const e0 = s.edges.findIndex(
+      (ed, e) =>
+        (ed.a === open || ed.b === open) && !s.players.some((q) => q.roads.includes(e))
+    );
+    assert.ok(e0 >= 0, 'a free edge touches the open corner');
+    a.roads.push(e0);
+  }
+  assert.ok(settle, 'a legal settlement exists (free, distance >= 2, own road on the corner)');
   const before = Object.values(a.resources).reduce((n, v) => n + v, 0);
   g.applyAction({ type: 'build', kind: 'settlement', cell: settle.cell });
   assert.strictEqual(Object.values(a.resources).reduce((n, v) => n + v, 0), before - 4, 'settlement cost');
@@ -176,9 +264,9 @@ test('3-player: placement then roll/build/trade deductions', () => {
   assert.strictEqual(a.resources.ORE, 0);
   assert.strictEqual(a.resources.WOOD, 0);
 
-  // Bank trade: 2:1 (tradeRatio default 2). Give A two sheep, trade for 1 wood.
-  a.resources = { SHEEP: 2 };
-  g.applyAction({ type: 'buy', offer: { SHEEP: 2 }, demand: { WOOD: 1 } });
+  // Bank trade: base rate is now 4:1 (tradeRatio default 4, no port needed).
+  a.resources = { SHEEP: 4 };
+  g.applyAction({ type: 'buy', offer: { SHEEP: 4 }, demand: { WOOD: 1 } });
   assert.strictEqual(a.resources.SHEEP, 0);
   assert.strictEqual(a.resources.WOOD, 1);
 });
@@ -199,8 +287,10 @@ test('7-roll triggers the robber', () => {
 // 4b. First-roll-7 re-roll: the first roll of the game re-rolls a 7; the
 // re-roll decides (here it is a 2, so production, no robber).
 test('first-roll-7 is re-rolled', () => {
+  // 24 RNG values go to the dev-deck shuffle in start() before the dice.
+  const seq = [...Array(24).fill(0.5), 0.4, 0.55, 0.1, 0.1]; // 7, then 1+1
   let i = 0;
-  const rng = () => (i < 4 ? [0.4, 0.55, 0.1, 0.1][i++] : 0.1); // 7, then 1+1
+  const rng = () => (i < seq.length ? seq[i++] : 0.1);
   const g = new Game({ players: P3, seed: 1, rng }).start();
   const roll = g.rollDice('a');
   assert.strictEqual(roll, 2, 're-roll decides (2)');
@@ -208,7 +298,7 @@ test('first-roll-7 is re-rolled', () => {
   assert.strictEqual(g.state.stats.rolls[2], 1, 'stats count the effective roll');
   // A later-roll 7 (turn 2 onward) takes the normal path — no re-roll.
   let j = 0;
-  const seq2 = [0.4, 0.55, 0.1, 0.1, 0.4, 0.55]; // 7->re-roll 2, then 7
+  const seq2 = [...Array(24).fill(0.5), 0.4, 0.55, 0.1, 0.1, 0.4, 0.55]; // 7->re-roll 2, then 7
   const rng2 = () => (j < seq2.length ? seq2[j++] : 0.1);
   const g2 = new Game({ players: P3, seed: 2, rng: rng2 }).start();
   drivePlacement(g2);
@@ -274,6 +364,10 @@ test('bot-vs-bot game terminates with a winner', () => {
     la.find((x) => x.type === 'build' && x.kind === 'knight') ||
     la.find((x) => x.type === 'build' && x.kind === 'settlement') ||
     la.find((x) => x.type === 'build' && x.kind === 'road') ||
+    la.find((x) => x.type === 'playDevCard' && x.card === 'vp') ||
+    la.find((x) => x.type === 'playDevCard' && x.card === 'knight' && x.hex == null) ||
+    la.find((x) => x.type === 'playDevCard' && x.card === 'roadBuilder') ||
+    la.find((x) => x.type === 'playDevCard' && x.card === 'yearOfPlenty' && x.resource === 'ORE') ||
     la.find((x) => x.type === 'buy') ||
     { type: 'pass' };
   let actions = 0;
@@ -324,44 +418,66 @@ test('opening placement: settlement rules', () => {
   assert.throws(() => g.placeSettlement('a', v), /your building/);
 });
 
-// 10. Opening placement: road legality rules.
-test('opening placement: road rules', () => {
+// 10. Opening placement: the draft road rule — road #1 (road round 1) must
+// touch the placer's SECOND (most recently placed) settlement, road #2 (round
+// 2) the FIRST, so a player can never put both roads on the same settlement.
+test('opening placement: draft road rules (road #1 -> second, road #2 -> first)', () => {
   const g = new Game({ players: P3, seed: 42 }).start();
   const s = g.state;
   drivePlacement(g, 'road'); // all 4 settlements placed; roads begin with a
   assert.strictEqual(s.placement.piece, 'road');
+  assert.strictEqual(s.placement.round, 1);
   assert.strictEqual(s.turn, 0);
-  // A road must free-touch one of the placer's own settlements.
   const a = s.players[0];
-  const mine = g.legalActions('a').filter((x) => x.type === 'placeRoad' && x.ok);
+  const second = a.settlements[a.settlements.length - 1];
+  const first = a.settlements[0];
+  // Round 1: every legal candidate touches a's SECOND settlement only.
+  const mine = g.legalActions('a').filter((x) => x.type === 'placeRoad');
   assert.ok(mine.length, 'a has legal opening roads');
   for (const x of mine) {
     const ed = s.edges[x.cell];
-    assert.ok(
-      a.settlements.includes(ed.a) || a.settlements.includes(ed.b),
-      'legal road touches a\'s own settlement'
-    );
+    assert.ok(ed.a === second || ed.b === second, 'road #1 touches the second settlement only');
   }
-  // A road not touching a's settlements is illegal.
-  const notMine = g.legalActions('a').find((x) => x.type === 'placeRoad' && !x.ok);
-  assert.ok(notMine, 'illegal road candidates exist');
-  assert.throws(() => g.placeRoad('a', notMine.cell), /free-touch/);
-  // Place one: the edge is now occupied — no other player may take it either.
+  // An edge on the FIRST settlement is NOT a round-1 candidate, and forcing
+  // it throws the draft rule.
+  let eOnFirst = null;
+  for (let e = 0; e < s.edges.length; e++) {
+    const ed = s.edges[e];
+    if ((ed.a === first || ed.b === first) && !s.players.some((q) => q.roads.includes(e))) {
+      eOnFirst = e;
+      break;
+    }
+  }
+  assert.ok(eOnFirst != null, 'a free edge exists on the first settlement');
+  assert.ok(
+    !mine.some((x) => x.cell === eOnFirst),
+    'an edge on the first settlement is not a round-1 candidate'
+  );
+  assert.throws(() => g.placeRoad('a', eOnFirst), /draft rule/);
+  // Place road #1: the edge is now occupied — no other player may take it.
   const e = mine[0].cell;
   g.applyAction({ type: 'placeRoad', cell: e });
-  assert.deepStrictEqual(a.roads, [e], 'a placed their road');
+  assert.deepStrictEqual(a.roads, [e], 'a placed road #1');
   const b = s.players[1].id;
-  const forB = g.legalActions(b).find((x) => x.type === 'placeRoad' && x.cell === e);
-  assert.ok(forB && forB.ok === false, 'b cannot take an occupied edge');
-  // b and c finish round 1 of roads; when a's turn comes around again, the
-  // edge a already owns is still unavailable.
-  const c = s.players[2].id;
-  for (const pid of [b, c]) {
-    const act = g.legalActions(pid).filter((x) => x.type === 'placeRoad' && x.ok)[0];
+  assert.ok(
+    !g.legalActions(b).some((x) => x.type === 'placeRoad' && x.cell === e),
+    'b cannot take an occupied edge (it is not a candidate)'
+  );
+  // b and c finish round 1; back to a for round 2: candidates touch the
+  // FIRST settlement only (the other road never lands on the second).
+  for (const pid of [b, s.players[2].id]) {
+    const act = g.legalActions(pid).filter((x) => x.type === 'placeRoad')[0];
     assert.ok(act, pid + ' has a legal opening road');
     g.applyAction(act);
   }
   assert.strictEqual(s.turn, 0, 'back to a (round 2)');
+  assert.strictEqual(s.placement.round, 2);
+  const mine2 = g.legalActions('a').filter((x) => x.type === 'placeRoad');
+  assert.ok(mine2.length, 'a has legal round-2 roads');
+  for (const x of mine2) {
+    const ed = s.edges[x.cell];
+    assert.ok(ed.a === first || ed.b === first, 'road #2 touches the first settlement only');
+  }
   assert.throws(() => g.placeRoad('a', e), /already own that edge/);
 });
 
@@ -414,8 +530,8 @@ test('stats: rolls, resReceived, standings', () => {
   assert.strictEqual(s.stats.rollHistory[0], eff, 'roll history records it');
   // Production + trade gains are tracked too.
   const woodBefore = s.stats.resReceived.a.WOOD;
-  s.players[0].resources = { SHEEP: 2 };
-  g.applyAction({ type: 'buy', offer: { SHEEP: 2 }, demand: { WOOD: 1 } });
+  s.players[0].resources = { SHEEP: 4 };
+  g.applyAction({ type: 'buy', offer: { SHEEP: 4 }, demand: { WOOD: 1 } });
   assert.strictEqual(s.stats.resReceived.a.WOOD, woodBefore + 1, 'trade gain tracked');
   // A winner sets final standings (all players, sorted by score desc).
   s.players[0].settlements = [];
@@ -441,6 +557,339 @@ test('timers: state carries clamped timer config', () => {
   assert.strictEqual(g.state.timers.placement, 0, 'negative placement limit clamped to 0');
   const def = new Game({ players: P3, seed: 42 }).start();
   assert.deepStrictEqual(def.state.timers, { turn: 0, placement: 120 }, 'default timers');
+});
+
+// 14. Post-draft settlement rules: a corner needs (1) room, (2) at least one
+// of the placer's OWN roads on it, (3) no settlement/city on an edge-adjacent
+// corner; and a corner ON a port hex is a perfectly legal spot.
+test('post-draft settlement: own-road + distance rules, port corners buildable', () => {
+  const g = new Game({ players: P3, seed: 42, archetype: 'standard' }).start();
+  const s = g.state;
+  drivePlacement(g);
+  g.applyAction({ type: 'roll' });
+  if (s.robberPending) g.applyAction({ type: 'moveRobber', hex: s.robberHex });
+  const a = s.players[0];
+  const onPort = (v) => s.vertices[v].hexes.some((hi) => s.hexes[hi].ports.length);
+  const settleCandidates = () =>
+    g.legalActions('a').filter((x) => x.type === 'build' && x.kind === 'settlement');
+  // Right after the draft a's roads touch its own settlements, so every
+  // corner next to them is blocked by the distance rule — extend roads until
+  // a legal corner exists, preferring one on a port hex.
+  const openOnPort = () =>
+    s.vertices.findIndex((vt) => {
+      const w = vt.id;
+      if (!onPort(w)) return false;
+      const here = s.players.reduce(
+        (n, q) => n + (q.settlements.includes(w) ? 1 : 0) + (q.cities.includes(w) ? 1 : 0),
+        0
+      );
+      const near = (s.vertexAdj[w] || []).some(
+        (x) => s.players.some((q) => q.settlements.includes(x) || q.cities.includes(x))
+      );
+      return here < 2 && !near;
+    });
+  let target = null;
+  let builtOnPort = false;
+  for (let i = 0; i < 30; i++) {
+    a.resources = { SHEEP: 1, ORE: 2, WOOD: 2, PEANUTS: 1 }; // covers both costs
+    const cands = settleCandidates();
+    const portCand = cands.find((x) => onPort(x.cell));
+    if (portCand) {
+      target = portCand.cell;
+      builtOnPort = true;
+      break;
+    }
+    const ext = g.legalActions('a').find((x) => x.type === 'build' && x.kind === 'road');
+    if (ext) {
+      g.applyAction({ type: 'build', kind: 'road', cell: ext.cell });
+      continue;
+    }
+    if (i === 29) {
+      target = cands[0] && cands[0].cell;
+      break;
+    }
+    // a's road network is saturated around the clustered draft settlements:
+    // attach a test-only road to a free, distant corner ON A PORT HEX (the
+    // applier checks the corner has an own road, not road connectivity).
+    const open = openOnPort();
+    assert.ok(open >= 0, 'a free, distant corner on a port hex exists');
+    const e0 = s.edges.findIndex(
+      (ed, e) =>
+        (ed.a === open || ed.b === open) && !s.players.some((q) => q.roads.includes(e))
+    );
+    assert.ok(e0 >= 0, 'a free edge touches the port corner');
+    a.roads.push(e0);
+    target = open;
+    builtOnPort = true;
+    break;
+  }
+  assert.ok(target != null, 'a legal post-draft settlement corner exists');
+  assert.ok(builtOnPort, 'a legal settlement corner on a port hex is reachable');
+  const v = target;
+  assert.ok(g._vertexHasRoad(a, v), 'the corner touches one of a\'s roads');
+  const before = Object.values(a.resources).reduce((n, x) => n + x, 0);
+  g.applyAction({ type: 'build', kind: 'settlement', cell: v });
+  assert.ok(a.settlements.includes(v), 'settlement built on the port corner');
+  assert.strictEqual(Object.values(a.resources).reduce((n, x) => n + x, 0), before - 4, 'settlement cost');
+  assert.ok(
+    s.log[s.log.length - 1].events.some((ev) => ev.startsWith('A built a settlement')),
+    'the build is in the log events'
+  );
+  // Distance rule: an adjacent (with room) corner is now too close.
+  a.resources = { SHEEP: 1, ORE: 1, WOOD: 1, PEANUTS: 1 };
+  const u = (s.vertexAdj[v] || []).find(
+    (x) =>
+      s.players.reduce(
+        (n, q) => n + (q.settlements.includes(x) ? 1 : 0) + (q.cities.includes(x) ? 1 : 0),
+        0
+      ) < 2
+  );
+  assert.ok(u != null, 'v has an adjacent corner with room');
+  assert.throws(
+    () => g.applyAction({ type: 'build', kind: 'settlement', cell: u }),
+    /too close/,
+    'a corner edge-adjacent to the new settlement is blocked'
+  );
+  // Own-road rule: a free, distant corner with NO a road is not a candidate
+  // and is rejected by the applier.
+  const noRoad = s.vertices
+    .filter((vt) => {
+      const w = vt.id;
+      const here = s.players.reduce(
+        (n, q) => n + (q.settlements.includes(w) ? 1 : 0) + (q.cities.includes(w) ? 1 : 0),
+        0
+      );
+      const near = (s.vertexAdj[w] || []).some(
+        (x) => s.players.some((q) => q.settlements.includes(x) || q.cities.includes(x))
+      );
+      return here < 2 && !near && !g._vertexHasRoad(a, w);
+    })
+    .map((vt) => vt.id)[0];
+  assert.ok(noRoad != null, 'a free, distant corner without an a road exists');
+  assert.ok(!settleCandidates().some((x) => x.cell === noRoad), 'not a settlement candidate');
+  assert.throws(
+    () => g.applyAction({ type: 'build', kind: 'settlement', cell: noRoad }),
+    /roads on that corner/,
+    'building without an own road on the corner is rejected'
+  );
+});
+
+// 15. Dev cards: the seeded 25-card deck, the bank buy, and every play type.
+test('dev cards: seeded deck, buy, knight, road builder, year of plenty, VP', () => {
+  const g = new Game({ players: P3, seed: 42, archetype: 'standard' }).start();
+  const s = g.state;
+  // Deck: 10 knights + 5 of each of the other three, shuffled per game seed.
+  assert.strictEqual(s.devDeck.length, 25, '25-card dev deck');
+  const tally = {};
+  for (const c of s.devDeck) tally[c] = (tally[c] || 0) + 1;
+  assert.deepStrictEqual(tally, { knight: 10, roadBuilder: 5, yearOfPlenty: 5, vp: 5 });
+  for (const c of DEV_CARDS) assert.ok(tally[c], 'deck holds every dev card type');
+  assert.deepStrictEqual(
+    new Game({ players: P3, seed: 42, archetype: 'standard' }).start().state.devDeck,
+    s.devDeck,
+    'deck order is deterministic per seed'
+  );
+  assert.notDeepStrictEqual(
+    new Game({ players: P3, seed: 43, archetype: 'standard' }).start().state.devDeck,
+    s.devDeck,
+    'a different seed gives a different order'
+  );
+  drivePlacement(g);
+  const a = s.players[0];
+  // No buying before the roll.
+  assert.throws(() => g.buyDevCard('a'), /must roll before trading/);
+  g.applyAction({ type: 'roll' });
+  if (s.robberPending) g.applyAction({ type: 'moveRobber', hex: s.robberHex });
+  // Buy: 1 sheep + 1 ore + 1 peanut -> the top of the deck into the hidden hand.
+  a.resources = { SHEEP: 1, ORE: 1, PEANUTS: 1 };
+  const top = s.devDeck[0];
+  g.applyAction({ type: 'buy', offer: { ...DEV_COST }, demand: { DEV: 1 } });
+  assert.deepStrictEqual(a.devCards, [top], 'the drawn card enters the hidden hand');
+  assert.strictEqual(s.devDeck.length, 24, 'the deck shrank by one');
+  // Knight: army +1, the optional robber move (+ steal) is logged, no discard.
+  a.devCards = ['knight'];
+  const hex = (s.robberHex + 1) % s.hexes.length;
+  g.applyAction({ type: 'playDevCard', card: 'knight', hex });
+  assert.strictEqual(a.army, 1, 'the knight was built into the army');
+  assert.deepStrictEqual(a.devCards, [], 'the card left the hand');
+  assert.strictEqual(s.robberHex, hex, 'the robber moved with the knight');
+  assert.deepStrictEqual(
+    s.log[s.log.length - 1].robber,
+    { hex, movedBy: 'a' },
+    'the knight robber move is in the log'
+  );
+  assert.throws(
+    () => g.applyAction({ type: 'playDevCard', card: 'knight' }),
+    /one dev card per turn/,
+    'a second dev play on the same turn is rejected'
+  );
+  // roadBuilder: a free road on an unowned edge free-touching an own building.
+  const g3 = new Game({ players: P3, seed: 42, archetype: 'standard' }).start();
+  drivePlacement(g3);
+  g3.applyAction({ type: 'roll' });
+  if (g3.state.robberPending) g3.applyAction({ type: 'moveRobber', hex: g3.state.robberHex });
+  const a3 = g3.state.players[0];
+  a3.devCards = ['roadBuilder'];
+  const rb = g3.legalActions('a').find((x) => x.type === 'playDevCard' && x.card === 'roadBuilder');
+  assert.ok(rb, 'a road-builder candidate exists (an edge on an own settlement)');
+  g3.applyAction({ type: 'playDevCard', card: 'roadBuilder', cell: rb.cell });
+  assert.ok(a3.roads.includes(rb.cell), 'the free road was built');
+  // yearOfPlenty: +2 of the named resource.
+  const g4 = new Game({ players: P3, seed: 42, archetype: 'standard' }).start();
+  drivePlacement(g4);
+  g4.applyAction({ type: 'roll' });
+  if (g4.state.robberPending) g4.applyAction({ type: 'moveRobber', hex: g4.state.robberHex });
+  const a4 = g4.state.players[0];
+  a4.resources = { WOOD: 1 };
+  a4.devCards = ['yearOfPlenty'];
+  const yop = g4.legalActions('a').find(
+    (x) => x.type === 'playDevCard' && x.card === 'yearOfPlenty' && x.resource === 'WOOD'
+  );
+  assert.ok(yop, 'a year-of-plenty candidate exists per resource');
+  g4.applyAction({ type: 'playDevCard', card: 'yearOfPlenty', resource: 'WOOD' });
+  assert.strictEqual(a4.resources.WOOD, 3, '+2 of the named resource');
+  // vp: +1 hidden VP in the score; knights still HELD count for largest army.
+  const g5 = new Game({ players: P3, seed: 42, archetype: 'standard' }).start();
+  drivePlacement(g5);
+  g5.applyAction({ type: 'roll' });
+  if (g5.state.robberPending) g5.applyAction({ type: 'moveRobber', hex: g5.state.robberHex });
+  const a5 = g5.state.players[0];
+  a5.devCards = ['knight', 'knight', 'knight', 'vp']; // 3 held + 0 built
+  g5._recomputeBonuses(); // the direct state edit above skipped the recalc
+  const vpScoreBase = g5.score('a');
+  g5.applyAction({ type: 'playDevCard', card: 'vp' });
+  assert.strictEqual(a5.vpCards, 1, 'the VP card adds a hidden VP');
+  assert.strictEqual(g5.score('a'), vpScoreBase + 1, 'the VP card is in the score');
+  assert.deepStrictEqual(
+    g5.state.largestArmy,
+    { player: 'a', size: 3 },
+    'the 3 held knights count toward the largest army'
+  );
+});
+
+// 16. Per-roll game log: entry shape, gains, robber, events, and the 100 cap.
+test('game log: per-roll entries, capped at LOG_CAP', () => {
+  const g = new Game({ players: P3, seed: 42, archetype: 'standard' }).start();
+  const s = g.state;
+  drivePlacement(g);
+  assert.deepStrictEqual(s.log, [], 'no log entries before the first roll');
+  g.applyAction({ type: 'roll' });
+  const isSeven = s.lastRoll[0] + s.lastRoll[1] === 7;
+  if (s.robberPending) g.applyAction({ type: 'moveRobber', hex: s.robberHex });
+  const e0 = s.log[0];
+  assert.strictEqual(e0.n, 1, 'first entry is roll #1');
+  assert.deepStrictEqual(e0.roll, s.lastRoll, 'the entry keeps the effective dice');
+  if (isSeven) assert.deepStrictEqual(e0.robber, { hex: s.robberHex, movedBy: 'a' }, 'the robber move is logged');
+  else assert.strictEqual(e0.robber, null, 'no robber move on a non-7 roll');
+  assert.ok('gain' in e0 && typeof e0.gain === 'object', 'entry.gain is a plain object');
+  // A build on this turn lands in entry.events.
+  const a = s.players[0];
+  a.resources = { ORE: 1, WOOD: 1 };
+  const road = g.legalActions('a').find((x) => x.type === 'build' && x.kind === 'road');
+  g.applyAction({ type: 'build', kind: 'road', cell: road.cell });
+  assert.ok(
+    e0.events.some((ev) => ev.startsWith('A built a road')),
+    'the build is in the log events'
+  );
+  // Cap: roll+pass LOG_CAP+10 turns -> the log holds only the last LOG_CAP.
+  for (let i = 0; i < LOG_CAP + 10; i++) {
+    if (!s.rolled) {
+      g.applyAction({ type: 'roll' });
+      if (s.robberPending) g.applyAction({ type: 'moveRobber', hex: s.robberHex });
+    }
+    g.applyAction({ type: 'pass' });
+  }
+  assert.strictEqual(s.log.length, LOG_CAP, 'the log is capped at LOG_CAP');
+  for (const e of s.log) {
+    assert.strictEqual(typeof e.n, 'number', 'entry.n');
+    assert.strictEqual(e.roll.length, 2, 'entry.roll');
+    assert.ok('gain' in e && 'robber' in e, 'entry.gain / entry.robber');
+    assert.ok(Array.isArray(e.events), 'entry.events');
+  }
+  assert.ok(
+    s.log.some((e) =>
+      Object.values(e.gain).some((byRes) => Object.values(byRes).some((v) => v > 0))
+    ),
+    'some logged roll produced resources into entry.gain'
+  );
+  const seven = s.log.find((e) => e.roll[0] + e.roll[1] === 7);
+  assert.ok(seven, 'a 7 appears in 110 logged rolls');
+  assert.ok(seven.robber && seven.robber.movedBy, 'a 7-roll entry records the robber move');
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(s.log)), s.log, 'the log is plain JSON');
+});
+
+// 17. Trading rule: the base bank trade is 4:1 (no port needed); 3:1 needs a
+// settlement/city ON a generic 3:1 port; 2:1 needs one on the 2:1 port of
+// the OFFERED resource.
+test('bank trades: base 4:1, port-gated 3:1 and 2:1', () => {
+  const g = new Game({ players: P3, seed: 42, archetype: 'standard' }).start();
+  const s = g.state;
+  drivePlacement(g);
+  g.applyAction({ type: 'roll' });
+  if (s.robberPending) g.applyAction({ type: 'moveRobber', hex: s.robberHex });
+  const a = s.players[0];
+  // Base: 4:1 works with no ports controlled at all.
+  a.resources = { SHEEP: 4 };
+  g.applyAction({ type: 'buy', offer: { SHEEP: 4 }, demand: { WOOD: 1 } });
+  assert.strictEqual(a.resources.WOOD, 1, '4:1 is the base rate');
+  // Without a controlled port, 3:1 and 2:1 are rejected. (Strip a's
+  // buildings so it definitely controls no port, then restore them.)
+  const savedSettle = a.settlements.slice();
+  const savedCities = a.cities.slice();
+  a.settlements = [];
+  a.cities = [];
+  a.resources = { SHEEP: 3 };
+  assert.throws(
+    () => g.applyAction({ type: 'buy', offer: { SHEEP: 3 }, demand: { WOOD: 1 } }),
+    /invalid bank trade ratio/,
+    '3:1 needs a controlled generic port'
+  );
+  a.resources = { SHEEP: 2 };
+  assert.throws(
+    () => g.applyAction({ type: 'buy', offer: { SHEEP: 2 }, demand: { WOOD: 1 } }),
+    /invalid bank trade ratio/,
+    '2:1 needs a controlled 2:1 port'
+  );
+  // A settlement ON a generic 3:1 port opens 3:1 (any resource).
+  const anyHex = s.hexes.find((h) => h.ports.some((pt) => pt.kind === 'any')).index;
+  const vAny = s.hexVertices[anyHex][0];
+  a.settlements = [vAny];
+  a.cities = [];
+  a.resources = { BRICK: 3 };
+  g.applyAction({ type: 'buy', offer: { BRICK: 3 }, demand: { ORE: 1 } });
+  assert.strictEqual(a.resources.ORE, 1, '3:1 via a controlled generic port');
+  // A settlement ON the SHEEP 2:1 port opens 2:1 for SHEEP only.
+  const sheepHex = s.hexes.find(
+    (h) => h.ports.some((pt) => pt.kind === 'ratio' && pt.resource === 'SHEEP')
+  ).index;
+  const oreHex = s.hexes.find(
+    (h) => h.ports.some((pt) => pt.kind === 'ratio' && pt.resource === 'ORE')
+  ).index;
+  const vSheep = s.hexVertices[sheepHex].find((v) => !s.hexVertices[oreHex].includes(v));
+  assert.ok(vSheep != null, 'a corner on the SHEEP port hex clear of the ORE port hex');
+  a.settlements = [vSheep];
+  a.resources = { SHEEP: 2 };
+  g.applyAction({ type: 'buy', offer: { SHEEP: 2 }, demand: { WOOD: 1 } });
+  assert.strictEqual(a.resources.WOOD, 1, '2:1 via a controlled 2:1 port of the offered resource');
+  a.resources = { ORE: 2 };
+  assert.throws(
+    () => g.applyAction({ type: 'buy', offer: { ORE: 2 }, demand: { WOOD: 1 } }),
+    /invalid bank trade ratio/,
+    '2:1 does not apply to a resource with no controlled 2:1 port'
+  );
+  // legalActions exposes the available rates as separate candidates.
+  a.resources = { SHEEP: 4 };
+  const rates = [
+    ...new Set(
+      g
+        .legalActions('a')
+        .filter((x) => x.type === 'buy' && x.offer && x.offer.SHEEP && (!x.demand || !x.demand.DEV))
+        .map((x) => x.offer.SHEEP)
+    ),
+  ];
+  assert.ok(rates.includes(2) && rates.includes(4), '2:1 and 4:1 SHEEP offers are candidates');
+  a.settlements = savedSettle;
+  a.cities = savedCities;
 });
 
 // ---- summary ----------------------------------------------------------------

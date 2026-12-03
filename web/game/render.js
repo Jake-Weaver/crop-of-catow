@@ -28,6 +28,13 @@ export const RESOURCE_META = [
   { key: 'ORE', label: 'Ore' },
 ];
 
+// Escape untrusted strings (player names) before they land in markup.
+export function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])
+  );
+}
+
 // Per-hex looks: a soft vertical gradient (light top-left -> dark bottom-right)
 // plus a stroke. pasture = light green, forest = deep green, hills = brown/tan,
 // mountains = grey, fields = golden, desert = sand.
@@ -313,10 +320,19 @@ export function renderBoard(container, state, view = {}) {
       const py = best.y + ((best.y - boardCy) / n) * 0.28;
       for (const pt of h.ports) {
         const any = pt.kind === 'any';
+        // 2:1 ports carry the resource's own icon inside the circle; the 3:1
+        // "any" ports get a neutral diamond. The ratio label sits BELOW the
+        // circle (class port-label-out) so it doesn't fight the icon.
+        const inner = any
+          ? `<circle cx="${px}" cy="${py}" r="0.3" fill="${BRAND.panel}" stroke="${BRAND.tan}" stroke-width="0.07"/>` +
+            `<path d="M${px} ${py - 0.16} L${px + 0.16} ${py} L${px} ${py + 0.16} L${px - 0.16} ${py} Z" ` +
+            `fill="${BRAND.tan}" stroke="#fff9ee" stroke-width="0.04"/>`
+          : `<circle cx="${px}" cy="${py}" r="0.3" fill="#c9a05a" stroke="#fff9ee" stroke-width="0.07"/>` +
+            boardGlyph(pt.resource, px, py, 0.016, prefix);
         parts.push(
-          `<circle cx="${px}" cy="${py}" r="0.3" fill="${any ? BRAND.tan : '#c9a05a'}" ` +
-          `stroke="#fff9ee" stroke-width="0.07"><title>${any ? '3:1 any-resource port' : `2:1 ${pt.resource.toLowerCase()} port`}</title></circle>` +
-          `<text x="${px}" y="${py + 0.09}" class="port-label">${any ? '3:1' : '2:1'}</text>`
+          `<g class="port">${inner}` +
+          `<title>${any ? '3:1 any-resource port' : `2:1 ${pt.resource.toLowerCase()} port`}</title>` +
+          `<text x="${px}" y="${py + 0.52}" class="port-label-out">${any ? '3:1' : '2:1'}</text></g>`
         );
       }
     }
@@ -350,12 +366,6 @@ export function renderBoard(container, state, view = {}) {
         `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${color}" ` +
         `stroke-width="0.13" stroke-linecap="round" class="road${pid === view.turnId ? ' turn-glow' : ''}" data-edge="${e}"/>`
       );
-      if (legalE.has(e)) {
-        parts.push(
-          `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" class="edge-halo" data-edge="${e}">` +
-          `<title>Build road here</title></line>`
-        );
-      }
     }
   }
 
@@ -368,7 +378,7 @@ export function renderBoard(container, state, view = {}) {
         `<g transform="translate(${vt.x} ${vt.y})" class="city${glow}" data-v="${v}">` +
         `<rect x="-0.34" y="-0.34" width="0.68" height="0.68" rx="0.14" fill="${p.color}" stroke="#fff9ee" stroke-width="0.05"/>` +
         `<rect x="-0.16" y="-0.16" width="0.32" height="0.32" rx="0.06" fill="none" stroke="#fff9ee" stroke-width="0.05"/>` +
-        `<title>${p.name} — city</title></g>`
+        `<title>${esc(p.name)} — city</title></g>`
       );
     }
     for (const v of p.settlements) {
@@ -376,7 +386,7 @@ export function renderBoard(container, state, view = {}) {
       parts.push(
         `<g transform="translate(${vt.x} ${vt.y})" class="settle${glow}" data-v="${v}">` +
         `<path d="M-0.27 0.3 L-0.27 -0.04 L0 -0.3 L0.27 -0.04 L0.27 0.3 Z" ` +
-        `fill="${p.color}" stroke="#fff9ee" stroke-width="0.05"><title>${p.name} — settlement</title></path></g>`
+        `fill="${p.color}" stroke="#fff9ee" stroke-width="0.05"><title>${esc(p.name)} — settlement</title></path></g>`
       );
     }
   }
@@ -386,6 +396,17 @@ export function renderBoard(container, state, view = {}) {
     const vt = v0[v];
     if (!vt) continue;
     parts.push(`<circle cx="${vt.x}" cy="${vt.y}" r="0.44" class="halo" data-v="${v}" style="--halo:${halo}"><title>Build here</title></circle>`);
+  }
+  // legal road edges get their own halo whether or not a road is already there
+  for (const e of legalE) {
+    const ed = s.edges[e];
+    if (!ed) continue;
+    const a = v0[ed.a], b = v0[ed.b];
+    if (!a || !b) continue;
+    parts.push(
+      `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" class="edge-halo" data-edge="${e}" style="--halo:${halo}">` +
+      `<title>Build road here</title></line>`
+    );
   }
 
   // --- invisible click targets (vertices, edges) on top of everything ---
@@ -499,9 +520,77 @@ export function setDice(el, roll) {
     : '<span class="dice-idle" aria-label="no rolls yet">—</span>';
 }
 
+// ---- dev cards -----------------------------------------------------------------
+// The four dev-card types (engine DEV_CARDS) with UI copy.
+export const DEV_CARD_META = {
+  knight: { label: 'Knight', desc: 'Army +1, may move the robber' },
+  roadBuilder: { label: 'Road builder', desc: 'Place a free road' },
+  yearOfPlenty: { label: 'Year of Plenty', desc: '+2 of any resource' },
+  vp: { label: 'Victory point', desc: '+1 hidden point' },
+};
+
+// Small standalone <svg> icons for the dev-card chips (no sprite needed —
+// the hand strips render outside the board SVG).
+export function devCardIcon(card, px = 18) {
+  const box = `<svg viewBox="0 0 24 24" width="${px}" height="${px}" aria-hidden="true">`;
+  switch (card) {
+    case 'knight':
+      return (
+        box +
+        `<path d="M12 2 L20 6 V12 C20 17 16 20.5 12 22 C8 20.5 4 17 4 12 V6 Z" ` +
+        `fill="#4a5568" stroke="#fff9ee" stroke-width="1.4"/><path d="M12 6 V18 M8 9 H16" stroke="#f7ecd9" stroke-width="1.6"/></svg>`
+      );
+    case 'roadBuilder':
+      return (
+        box +
+        `<rect x="4" y="4" width="16" height="16" rx="2" fill="#5b6068" stroke="#f7ecd9" stroke-width="1.2"/>` +
+        `<path d="M12 5 V19" stroke="#f7ecd9" stroke-width="1.6" stroke-dasharray="2.6 2.2" fill="none"/></svg>`
+      );
+    case 'yearOfPlenty':
+      return box + GLYPHS.PEANUTS + '<text x="17.5" y="6.5" font-size="6" font-weight="700" fill="#7a4b1d">+2</text></svg>';
+    case 'vp':
+      return (
+        box +
+        `<path d="M12 3 L14.6 9.4 L21 9.8 L15.9 14 L17.5 20.4 L12 16.8 L6.5 20.4 L8.1 14 L3 9.8 L9.4 9.4 Z" ` +
+        `fill="#e8b04f" stroke="#9c6b21" stroke-width="1.3"/></svg>`
+      );
+    default:
+      return box + '</svg>';
+  }
+}
+
+// The player's hidden dev-card hand, grouped by type: one chip per type held,
+// with a count when you hold more than one. Clicks are wired by ui.js
+// (chips are <button class="dev-chip" data-devcard="...">).
+export function renderDevHand(el, player) {
+  const cards = player.devCards || [];
+  if (!cards.length) {
+    el.innerHTML =
+      '<p class="mod-note dev-empty">No dev cards yet — buy one for 1 sheep + 1 ore + 1 peanut.</p>';
+    return;
+  }
+  const counts = {};
+  for (const c of cards) counts[c] = (counts[c] || 0) + 1;
+  el.innerHTML = Object.keys(DEV_CARD_META)
+    .filter((c) => counts[c])
+    .map((c) => {
+      const m = DEV_CARD_META[c];
+      return (
+        `<button class="dev-chip" data-devcard="${c}" type="button" title="${m.desc}">` +
+        devCardIcon(c, 18) +
+        `<span>${m.label}</span>` +
+        (counts[c] > 1 ? `<b>×${counts[c]}</b>` : '') +
+        `</button>`
+      );
+    })
+    .join('');
+}
+
 // ---- score (pure function of state — used by the win screen) -------------------
+// Matches the engine: settlements(1) + cities(2) + hidden VP cards(1 each),
+// +2 longest road, +2 largest army when this player holds the max.
 export function playerScore(state, player) {
-  let sc = player.settlements.length + player.cities.length * 2;
+  let sc = player.settlements.length + player.cities.length * 2 + (player.vpCards || 0);
   if (state.longestRoad.player === player.id) sc += 2;
   if (state.largestArmy.player === player.id) sc += 2;
   return sc;

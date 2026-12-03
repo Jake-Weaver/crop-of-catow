@@ -241,5 +241,88 @@ async function drivePlacement(room) {
   room.destroy();
 }
 
+// ---- 7. chat: ephemeral broadcast, 200-char cap, seated-in-live-room only -----
+{
+  const { room, host } = makeRoom();
+  room.addHuman('Fred');
+  const fred = new FakeSocket();
+  room.attach(fred, 'Fred');
+
+  const ts0 = Date.now();
+  assert.equal(room.handleChat('h1', 'hello room', host), true, 'a seated player can chat');
+  const chatHost = host.log.find((m) => m.type === 'chat');
+  assert.equal(chatHost.from, 'Host', 'from = the sender\'s player name');
+  assert.equal(chatHost.text, 'hello room');
+  assert.ok(chatHost.ts >= ts0 && chatHost.ts <= Date.now(), 'ts is an epoch-ms stamp');
+  const chatFred = fred.log.find((m) => m.type === 'chat');
+  assert.deepEqual(
+    { from: chatFred.from, text: chatFred.text },
+    { from: 'Host', text: 'hello room' },
+    'the second socket sees the same chat (sender included)'
+  );
+
+  // Fred replies — the host socket sees it too (symmetric broadcast).
+  assert.equal(room.handleChat('h2', 'hi host', fred), true);
+  const hostChats = host.log.filter((m) => m.type === 'chat');
+  assert.equal(hostChats[hostChats.length - 1].text, 'hi host');
+  assert.equal(hostChats[hostChats.length - 1].from, 'Fred');
+
+  // Ephemeral: chat is NOT stored on the state (a re-joiner gets no history).
+  assert.equal(room.game.state.chat, undefined);
+  assert.ok(!JSON.stringify(room.game.state).includes('hello room'), 'chat text never lands in state');
+
+  // Over 200 chars -> rejected: bad-message to the sender, NOT broadcast.
+  const chatCountBefore = host.log.filter((m) => m.type === 'chat').length;
+  assert.equal(room.handleChat('h1', 'x'.repeat(201), host), false, 'a 201-char chat is refused');
+  assert.ok(
+    host.log.some((m) => m.type === 'error' && m.error === 'bad-message'),
+    'the oversized sender gets {type:error, bad-message}'
+  );
+  assert.equal(
+    host.log.filter((m) => m.type === 'chat').length,
+    chatCountBefore,
+    'the oversized chat was not broadcast'
+  );
+  // Exactly 200 chars is fine; whitespace-only / non-string text is ignored.
+  assert.equal(room.handleChat('h1', 'y'.repeat(200), host), true, 'a 200-char chat passes');
+  assert.equal(room.handleChat('h1', '   ', host), false, 'whitespace-only is ignored');
+  assert.equal(room.handleChat('h1', null, host), false, 'null text is ignored');
+  // A non-seated player id is refused.
+  assert.equal(room.handleChat('h9', 'ghost', host), false, 'a non-seated id is refused');
+
+  // Once the room is over (abandoned), chat is ignored.
+  room.abandon('h1');
+  assert.equal(room.handleChat('h1', 'too late', host), false, 'no chat in a finished room');
+  room.destroy();
+}
+
+// ---- 8. state.log cap: trimmed to 100 before every state broadcast -------------
+{
+  const { room, host } = makeRoom();
+  const fakeLog = Array.from({ length: 150 }, (_, i) => ({
+    n: i,
+    roll: [3, 4],
+    gain: {},
+    robber: null,
+    events: [],
+  }));
+  room.game.state.log = fakeLog;
+  const snap = room.stateSnapshot();
+  assert.equal(snap.log.length, 100, 'stateSnapshot trims state.log to 100');
+  assert.equal(snap.log[0].n, 0, 'the cap keeps the OLDEST 100 entries');
+
+  // A full-state broadcast carries the trimmed log (not the 150-entry one).
+  const act = room.game.legalActions('h1').filter((a) => a.ok)[0];
+  assert.ok(room.handleAction('h1', act), 'an action still applies');
+  const lastState = host.log.filter((m) => m.type === 'state').at(-1);
+  assert.ok(Array.isArray(lastState.state.log), 'the broadcast state carries state.log');
+  assert.equal(lastState.state.log.length, 100, 'the broadcast state.log is capped at 100');
+
+  // A short log passes through untouched.
+  room.game.state.log = fakeLog.slice(0, 5);
+  assert.equal(room.stateSnapshot().log.length, 5, 'a sub-cap log is left alone');
+  room.destroy();
+}
+
 console.log('room.test.js: all green');
 process.exit(0);

@@ -14,6 +14,14 @@
 //
 // Reconnect: on close it re-joins by name a few times with backoff — the
 // server's room reply carries the full state, so no message log is needed.
+// Chat history is EPHEMERAL: server `{type:'chat'}` messages are emitted
+// (both to `on(cb)` subscribers as `{type:'chat', from, text, ts}` and to
+// `on('chat', cb)` overload subscribers) but NOT replayed on reconnect.
+//
+// Chat: `session.send({type:'chat', text})` forwards `{type:'chat', text}`
+// to the server (which trims, enforces the 200-char cap, and requires a
+// seated player of a live room) — chat is not a game action, so it is sent
+// regardless of whose turn it is.
 
 export function netSession(config = {}) {
   const name = String(config.name || 'Player').trim().slice(0, 18);
@@ -124,13 +132,26 @@ export function netSession(config = {}) {
     } else if (msg.type === 'abandon') {
       over = true;
       emit({ type: 'abandon' });
+    } else if (msg.type === 'chat') {
+      // Ephemeral room chat from the server: {type:'chat', from, text, ts}.
+      // Not stored / not replayed — a reconnect gets no chat history.
+      emit({ type: 'chat', from: msg.from, text: msg.text, ts: msg.ts ?? null });
     } else if (msg.type === 'error') {
       emit({ type: 'error', error: msg.error });
     }
   }
 
-  function send(action) {
-    if (destroyed || over) return;
+  function send(payload) {
+    if (destroyed) return;
+    // Chat is not a game action: forward it as {type:'chat', text} (the
+    // server trims, enforces the 200-char cap, and requires a seated player
+    // of a live room) — regardless of whose turn it is, and even after the
+    // game has ended (the server decides; a finished room is not live).
+    if (payload && payload.type === 'chat') {
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'chat', text: payload.text }));
+      return;
+    }
+    if (over) return;
     // Same contract as localSession: only your own actions. (The server
     // re-validates; this keeps the UI quiet when it's not your turn.)
     try {
@@ -141,18 +162,29 @@ export function netSession(config = {}) {
       /* state shape surprise — let the server decide */
     }
     if (!ws || ws.readyState !== 1) return;
-    ws.send(JSON.stringify({ type: 'action', action }));
+    ws.send(JSON.stringify({ type: 'action', action: payload }));
   }
 
-  function on(cb) {
-    listeners.add(cb);
-    // A late subscriber gets the current state immediately (same as a WS
-    // reconnect: the room reply / last broadcast carries the full state).
-    if (lastState) {
-      emit({ type: 'state', state: lastState });
-      if (lastState.winner) emit({ type: 'end' });
+  function on(sub, cb) {
+    if (typeof sub === 'function') {
+      // Existing contract: on(cb) — subscribe to ALL messages.
+      listeners.add(sub);
+      // A late subscriber gets the current state immediately (same as a WS
+      // reconnect: the room reply / last broadcast carries the full state).
+      // Chat is ephemeral — no catch-up, only state (+end on a winner).
+      if (lastState) {
+        emit({ type: 'state', state: lastState });
+        if (lastState.winner) emit({ type: 'end' });
+      }
+      return () => listeners.delete(sub);
     }
-    return () => listeners.delete(cb);
+    // Event-name overload: on('chat', ({from, text, ts}) => ...) — `cb`
+    // receives the matching message (chat: {type:'chat', from, text, ts}).
+    const fn = (m) => {
+      if (m && m.type === sub) cb(m);
+    };
+    listeners.add(fn);
+    return () => listeners.delete(fn);
   }
 
   function destroy() {

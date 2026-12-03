@@ -107,6 +107,16 @@ async function waitState(cl, pred, timeoutMs = 8000) {
 // The existing client also sees the join (full-state broadcast).
 await waitState(a, (m) => m.type === 'state' && m.state.players.some((p) => p.id === 'h2'));
 
+// Wait for ANY message matching a predicate (chat, error, ...).
+async function waitMsg(cl, pred, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const m = await cl.next(timeoutMs);
+    if (pred(m)) return m;
+    if (Date.now() > deadline) throw new Error('message predicate never matched');
+  }
+}
+
 // The opening placement phase drains on its own (placementLimit: 1 auto-plays
 // each stalled human step after 1s; the bot takes its steps on its 1.2s
 // cadence). Rolls only exist once `state.placement` is null.
@@ -158,6 +168,46 @@ c.send({ type: 'join', code: newCode(), name: 'Nobody' });
 const noRoom = await c.next();
 assert.equal(noRoom.type, 'error');
 assert.equal(noRoom.error, 'no-such-room');
+
+// ---- chat: two room clients see each other's messages --------------------------
+// Both clients get the broadcast (sender included); it carries the sender's
+// player name + an epoch-ms stamp.
+a.send({ type: 'chat', text: 'hello fred' });
+const chatToB = await waitMsg(b, (m) => m.type === 'chat');
+assert.equal(chatToB.from, 'Host', 'from = the sender\'s player name');
+assert.equal(chatToB.text, 'hello fred');
+assert.ok(Number.isFinite(chatToB.ts), 'chat carries an epoch-ms timestamp');
+const chatToA = await waitMsg(a, (m) => m.type === 'chat' && m.text === 'hello fred');
+assert.equal(chatToA.from, 'Host', 'the sender receives the broadcast too');
+
+// The friend replies — the host sees it.
+b.send({ type: 'chat', text: 'hi host' });
+const replyToA = await waitMsg(a, (m) => m.type === 'chat' && m.text === 'hi host');
+assert.equal(replyToA.from, 'Fred', 'the friend\'s chat reaches the host');
+
+// An oversized chat (>200 chars) is rejected: a bad-message error to the
+// sender, and NO broadcast to the other client.
+b.send({ type: 'chat', text: 'x'.repeat(201) });
+const chatErr = await waitMsg(b, (m) => m.type === 'error');
+assert.equal(chatErr.error, 'bad-message', 'oversized chat -> bad-message to the sender');
+let sawOversized = false;
+const drainStart = Date.now();
+for (;;) {
+  let m;
+  try {
+    m = await a.next(600);
+  } catch {
+    break; // queue drained — clean
+  }
+  if (m.type === 'chat' && m.text === 'x'.repeat(201)) sawOversized = true;
+  if (Date.now() - drainStart > 1500) break;
+}
+assert.equal(sawOversized, false, 'the rejected oversized chat was not broadcast');
+
+// A client with no seat (the failed join above) can't chat either.
+c.send({ type: 'chat', text: 'ghost chat' });
+const ghostErr = await waitMsg(c, (m) => m.type === 'error');
+assert.equal(ghostErr.error, 'bad-message', 'an unseated client\'s chat -> bad-message');
 
 // The always-on "peanuts" default room: the first joiner (any case of the
 // fixed code) hosts a fresh standard game vs 3 bots and takes the host seat.

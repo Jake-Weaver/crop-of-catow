@@ -12,6 +12,9 @@
 //   client -> {type:'action', action}
 //   client -> {type:'pause'} | {type:'resume'}   (host; freezes timers + bots)
 //   client -> {type:'abandon'}                    (HOST only -> not-host else)
+//   client -> {type:'chat', text}                 (trim, max 200 chars; over
+//              that -> bad-message to the sender, nothing broadcast; only a
+//              seated player of a live room can chat)
 //   server -> {type:'room', code, state, you}
 //   server -> {type:'state', state} | {type:'error', error} | {type:'end'}
 //   server -> {type:'timer', until, kind}         (until = epoch ms, null =
@@ -19,6 +22,11 @@
 //   server -> {type:'pause'} | {type:'resume'} | {type:'abandon'}
 //              (abandon: the room is over for everyone — clients go to the
 //              lobby; the game's `state.paused` flag covers re-joiners)
+//   server -> {type:'chat', from, text, ts}       (ts = epoch ms; EPHEMERAL —
+//              not stored in the state, so a re-joiner gets no chat history)
+//   `state.log` (the engine's per-roll log, capped at 100 by the engine)
+//   rides every full-state broadcast; the server trims its own copy to 100
+//   (Room.stateSnapshot) before broadcasting as defense-in-depth.
 //   `error` is one of: no-such-room | room-full | room-over | not-host
 //   (protocol) or bad-message (malformed JSON / payload) | unknown-message
 //   (unknown type) or an engine message (illegal action, e.g. building
@@ -109,7 +117,11 @@ export function startServer() {
             .filter((b) => b && typeof b === 'object' && !Array.isArray(b));
           const room = new Room({
             code: newCode(),
-            seed: Number.isFinite(Number(msg.seed)) ? Number(msg.seed) : 0,
+            // Fresh random board when the client sends no usable seed —
+            // "never the same map, unless fate makes it so".
+            seed: Number.isFinite(Number(msg.seed))
+              ? Number(msg.seed)
+              : 1 + Math.floor(Math.random() * 999999),
             map: typeof msg.map === 'string' ? msg.map : 'standard',
             mods:
               msg.mods && typeof msg.mods === 'object' && !Array.isArray(msg.mods)
@@ -128,7 +140,7 @@ export function startServer() {
           rooms.set(room.code, room);
           binding = { code: room.code, playerId: 'h1' };
           room.attach(ws, room.humans[0].name);
-          send(ws, { type: 'room', code: room.code, state: room.game.state, you: 'h1' });
+          send(ws, { type: 'room', code: room.code, state: room.stateSnapshot(), you: 'h1' });
         } else if (msg.type === 'join') {
           const codeStr = String(msg.code || '');
           let room = rooms.get(codeStr);
@@ -141,7 +153,9 @@ export function startServer() {
             const hostName = String(msg.name || 'Peanuts').trim().slice(0, 18) || 'Peanuts';
             room = new Room({
               code: DEFAULT_ROOM_CODE,
-              seed: 0,
+              // The default room is re-hosted every time it empties — give
+              // each incarnation a fresh board, like the create path.
+              seed: 1 + Math.floor(Math.random() * 999999),
               map: 'standard',
               hostName,
               bots: DEFAULT_ROOM_BOTS,
@@ -149,7 +163,7 @@ export function startServer() {
             rooms.set(DEFAULT_ROOM_CODE, room);
             binding = { code: room.code, playerId: 'h1' };
             room.attach(ws, hostName);
-            send(ws, { type: 'room', code: room.code, state: room.game.state, you: 'h1' });
+            send(ws, { type: 'room', code: room.code, state: room.stateSnapshot(), you: 'h1' });
             return;
           }
           if (!room) return send(ws, { type: 'error', error: 'no-such-room' });
@@ -170,9 +184,9 @@ export function startServer() {
           }
           binding = { code: room.code, playerId };
           room.attach(ws, name);
-          send(ws, { type: 'room', code: room.code, state: room.game.state, you: playerId });
+          send(ws, { type: 'room', code: room.code, state: room.stateSnapshot(), you: playerId });
           // A late joiner appears in everyone's state — broadcast it.
-          room.broadcast({ type: 'state', state: room.game.state });
+          room.broadcast({ type: 'state', state: room.stateSnapshot() });
         } else if (msg.type === 'action') {
           if (!binding) return send(ws, { type: 'error', error: 'bad-message' });
           if (!msg.action || typeof msg.action !== 'object' || Array.isArray(msg.action))
@@ -199,6 +213,15 @@ export function startServer() {
           // room.abandon() enforces host-only (sends `not-host` to the
           // sender) and broadcasts {type:'abandon'} to everyone.
           room.abandon(binding.playerId);
+        } else if (msg.type === 'chat') {
+          // Ephemeral room chat (not stored in state — a re-joiner gets no
+          // history). room.handleChat trims + enforces the 200-char cap
+          // (oversized -> bad-message to the sender, nothing broadcast) and
+          // requires a seated player of a live room.
+          if (!binding) return send(ws, { type: 'error', error: 'bad-message' });
+          const room = rooms.get(binding.code);
+          if (!room) return send(ws, { type: 'error', error: 'no-such-room' });
+          room.handleChat(binding.playerId, msg.text, ws);
         } else {
           send(ws, { type: 'error', error: 'unknown-message' });
         }

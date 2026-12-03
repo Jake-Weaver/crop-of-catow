@@ -15,7 +15,10 @@
 //   chooseBotAction(bot, game) -> ONE engine action for the bot's current turn:
 //     { type:'placeSettlement', cell } | { type:'placeRoad', cell } (opening
 //     placement) | { type:'roll' } | { type:'moveRobber', hex }
-//     | { type:'build', kind, cell } | { type:'buy', offer, demand }
+//     | { type:'build', kind, cell }
+//     | { type:'buy', offer, demand } (demand {DEV:1} = buy a dev card;
+//       the fixed dev price 1 SHEEP + 1 ORE + 1 PEANUTS is offered)
+//     | { type:'playDevCard', card, hex?|cell?|resource? }
 //     | { type:'trade', with, offer, demand } | { type:'pass' }
 //     The bot operates on the CURRENT player (game.state.players[state.turn]) —
 //     the server calls it only when it is the bot's turn.
@@ -191,14 +194,21 @@ function roadValue(bot, game, p, e) {
   return val;
 }
 
+// Effective army: knights played (p.army) plus knight cards still held in the
+// dev-card hand (the engine scores the largest-army bonus this way).
+function effArmyOf(p) {
+  return p.army + (p.devCards || []).filter((c) => c === 'knight').length;
+}
+
 function knightValue(bot, game, p) {
   const T = TARGETS[bot.personality];
   const s = game.state;
+  const myArmy = effArmyOf(p);
   let base;
-  if (p.army === 2) {
-    const top = Math.max(...s.players.map((q) => q.army));
+  if (myArmy === 2) {
+    const top = Math.max(...s.players.map(effArmyOf));
     base = top <= 2 ? 22 : 12; // reaching 3 = largest-army bonus
-  } else if (p.army >= 3) base = 4; // safety, no extra VP
+  } else if (myArmy >= 3) base = 4; // safety, no extra VP
   else base = 12; // investment: defense now, largest-army later
   return base * T.army;
 }
@@ -250,10 +260,11 @@ function playerTrades(bot, game, p) {
   return out;
 }
 
-// Port-aware bank trades a hard bot can do better than the base ratio
-// (matters when a mod raises tradeRatio, e.g. the hardMode preset).
+// Port-aware bank trades a bot can do better than the base ratio. With the
+// default 4:1 base rate these matter at every level above easy — a bot with
+// no port access would otherwise be starved of any cheap trade.
 function portTrades(bot, game, p) {
-  if (bot.level !== 'hard') return [];
+  if (bot.level === 'easy') return [];
   const s = game.state;
   const ratio = s.mods.tradeRatio;
   const out = [];
@@ -277,6 +288,73 @@ function portTrades(bot, game, p) {
     }
   }
   return out;
+}
+
+// ---- dev cards ----------------------------------------------------------------
+// Value of PLAYING a held dev card (the engine enforces one per turn, after
+// the robber is resolved; determinism comes from value + pickBest tie-breaks).
+function devPlayValue(bot, game, p, action) {
+  const T = TARGETS[bot.personality];
+  const s = game.state;
+  switch (action.card) {
+    case 'knight': {
+      let v = knightValue(bot, game, p); // army only
+      if (action.hex != null) {
+        // Optional robber move: sit on opponents' buildings, avoid our own
+        // (same instincts as pickRobberHex, per chosen hex).
+        const h = s.hexes[action.hex];
+        let mine = 0, theirs = 0;
+        for (const vid of s.hexVertices[action.hex]) {
+          for (const q of s.players) {
+            const n = (q.settlements.includes(vid) ? 1 : 0) + (q.cities.includes(vid) ? 2 : 0);
+            if (!n) continue;
+            if (q.id === p.id) mine += n;
+            else theirs += n;
+          }
+        }
+        v += (theirs * 3 * (0.5 + hexWeight(h)) - mine * 3) * T.army;
+        if (theirs === 0 && mine === 0) v -= 2; // no one to steal from: park only
+      }
+      return v;
+    }
+    case 'roadBuilder':
+      return roadValue(bot, game, p, action.cell) + 2; // free road beats a bought one
+    case 'yearOfPlenty': {
+      const B = action.resource;
+      const have = (p.resources[B] || 0) + 2;
+      let v = 0;
+      for (const kind of Object.keys(BUILD_COSTS)) {
+        const cost = BUILD_COSTS[kind];
+        if (!cost[B]) continue;
+        if (have >= cost[B] && hasAll({ ...p.resources, [B]: have }, cost))
+          v = Math.max(v, (UNLOCK_BONUS[kind] || 0) + 4);
+      }
+      return Math.max(v, Math.max(0, 3 - (p.resources[B] || 0)) * 2.5);
+    }
+    case 'vp':
+      // +1 hidden VP — cheaper than a city's +1 VP; top priority when it can
+      // finish the game.
+      return 7 * T.points + (s.mods.targetScore - game.score(p.id) <= 3 ? 5 : 0);
+    default:
+      return 0;
+  }
+}
+// Value of BUYING a card from the bank (top of a 25-card shuffled deck — the
+// exact card is unknown; base value + situational uplifts). A VP card is the
+// cheapest +1 on the board (3 resources for a hidden point), so this must
+// clear the trade bar (10) mid-game: otherwise strategic bots never buy
+// cards and the easy bot's random card play wins them.
+function devBuyValue(bot, game, p) {
+  const T = TARGETS[bot.personality];
+  const s = game.state;
+  const nearWin = s.mods.targetScore - game.score(p.id) <= 4;
+  // Knights are dead weight for personalities that never score army
+  // (aggressive: T.army = 0) — only buy when a VP card could actually win.
+  if (T.army === 0 && !nearWin) return 3;
+  let v = 6; // a card is worth its 3-resource cost plus hidden VP potential
+  if (T.army > 0 && effArmyOf(p) < 3) v += 5 * T.army; // a knight is likely + useful
+  if (nearWin) v += 4; // a VP card could win
+  return v;
 }
 
 // ---- robber placement --------------------------------------------------------
@@ -376,16 +454,22 @@ export function chooseBotAction(bot, game) {
   if (!s.rolled) return { type: 'roll' };
   if (s.robberPending) return { type: 'moveRobber', hex: pickRobberHex(bot, game) };
 
-  // easy: frequently pick a random legal build/trade instead of the best one.
-  const legal = game.legalActions(p.id).filter((a) => a.type === 'build' || a.type === 'buy');
+  // easy: frequently pick a random legal build/buy/dev-card instead of best.
+  const legal = game.legalActions(p.id).filter(
+    (a) => a.type === 'build' || a.type === 'buy' || a.type === 'playDevCard'
+  );
   if (bot.level === 'easy' && legal.length && game.rng() < 0.4) {
     return legal[Math.floor(game.rng() * legal.length)];
   }
 
-  // Candidates: builds from the engine's legal list, plus synthesized
-  // port trades (hard) and player trades (medium+).
+  // Candidates: builds + dev-card plays from the engine's legal list, plus
+  // synthesized port trades (medium+) and player trades (medium+). Dev-card
+  // BUYS go in trans (they spend resources, so the trade bar applies); dev-card
+  // PLAYS cost nothing (the card is already held), so they use the low build
+  // bar — otherwise strategic bots hoard hands full of cards they never play.
   const builds = [];
   const trans = [];
+  const devPlays = [];
   for (const a of legal) {
     if (a.type === 'build') {
       let val;
@@ -394,6 +478,10 @@ export function chooseBotAction(bot, game) {
       else if (a.kind === 'road') val = roadValue(bot, game, p, a.cell);
       else val = knightValue(bot, game, p);
       builds.push({ action: a, value: val });
+    } else if (a.type === 'playDevCard') {
+      devPlays.push({ action: a, value: devPlayValue(bot, game, p, a) });
+    } else if (a.demand && a.demand.DEV) {
+      trans.push({ action: a, value: devBuyValue(bot, game, p) });
     } else {
       trans.push({ action: a, value: buyValue(game, p, a.offer, a.demand) });
     }
@@ -408,12 +496,16 @@ export function chooseBotAction(bot, game) {
   const hard = bot.level === 'hard';
   const bestBuild = pickBest(builds, hard);
   const bestTrade = pickBest(trans, hard);
+  const bestDev = pickBest(devPlays, hard);
   const bOk = bestBuild && bestBuild.value >= BUILD_THRESHOLD;
   const tOk = bestTrade && bestTrade.value >= tradeThreshold(bot, game, p);
-  if (bOk && tOk) return (bestTrade.value > bestBuild.value ? bestTrade : bestBuild).action;
-  if (bOk) return bestBuild.action;
-  if (tOk) return bestTrade.action;
-  return { type: 'pass' };
+  const dOk = bestDev && bestDev.value >= BUILD_THRESHOLD;
+  const finals = [];
+  if (bOk) finals.push(bestBuild);
+  if (tOk) finals.push(bestTrade);
+  if (dOk) finals.push(bestDev);
+  if (!finals.length) return { type: 'pass' };
+  return pickBest(finals, hard).action;
 }
 
 // ---- convenience: drive a whole turn ------------------------------------------

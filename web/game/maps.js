@@ -14,8 +14,12 @@ export const NUMBER_BAG_SPEC = {
   2: 1, 3: 2, 4: 3, 5: 4, 6: 4, 7: 4, 8: 3, 9: 2, 10: 1, 11: 2, 12: 1,
 };
 
-// Map archetypes and their coastline / port profile.
-export const ARCHETYPES = ['standard', 'long-coast', 'desert-heavy', 'river', 'dense'];
+// Map archetypes. `random` is the DEFAULT (first): the 19-hex multiset
+// (4 pasture, 3 hills, 4 forest, 4 fields, 3 mountains, 1 desert) is shuffled
+// onto the 19 positions with a random (seeded) desert location, so every
+// game gets a different board. The other archetypes keep their fixed tile
+// layouts; ports are now generated the same way for ALL maps (see below).
+export const ARCHETYPES = ['random', 'standard', 'long-coast', 'desert-heavy', 'river', 'dense'];
 
 // --- Seeded PRNG (mulberry32) ------------------------------------------------
 export function mulberry32(seed) {
@@ -82,6 +86,10 @@ function isCoastline(cells) {
 //           soil), less BRICK/ORE.
 //   dense — a resource-dense island: heavier ORE + PEANUTS, no desert hex.
 const RESOURCE_WEIGHTS = {
+  // random (default) — the full 19-hex multiset: 4 pasture (SHEEP),
+  // 3 hills (BRICK), 4 forest (WOOD), 4 fields (PEANUTS), 3 mountains (ORE)
+  // + 1 desert, shuffled onto the 19 positions (exactly these counts).
+  random: { SHEEP: 4, BRICK: 3, WOOD: 4, PEANUTS: 4, ORE: 3 }, // 18
   river: { SHEEP: 4, WOOD: 5, BRICK: 2, PEANUTS: 5, ORE: 2 }, // 18
   dense: { SHEEP: 3, BRICK: 4, WOOD: 4, PEANUTS: 4, ORE: 4 }, // 19
 };
@@ -140,15 +148,18 @@ export function generateBoard(seed, archetype = 'standard') {
       ? 0 // dense island: every hex is a resource hex
       : 1;
 
-  // Choose which hexes are desert (interior hexes preferred so the coastline
-  // stays usable for ports). Deterministic given the RNG stream.
+  // Choose which hexes are desert. `random` puts the desert on any (seeded)
+  // position; the other archetypes prefer interior hexes so the coastline
+  // stays usable for ports. Deterministic given the RNG stream.
   const interior = cells
     .map((c, i) => i)
     .filter((i) => !coast[i].coast);
   const desertPool =
-    interior.length >= desertCount
-      ? shuffle(interior, rng)
-      : shuffle(cells.map((_, i) => i), rng);
+    archetype === 'random'
+      ? shuffle(cells.map((_, i) => i), rng) // any position, fully randomized
+      : interior.length >= desertCount
+        ? shuffle(interior, rng)
+        : shuffle(cells.map((_, i) => i), rng);
   const desertIdx = new Set(desertPool.slice(0, desertCount));
 
   // Robber start: a deterministic non-desert hex. Prefer the board center (index 8).
@@ -201,61 +212,19 @@ export function generateBoard(seed, archetype = 'standard') {
     hexes[i].number = numBag[ni++];
   }
 
-  // --- Ports ---
-  const portProfiles = {
-    standard: { count: 4, any: 2, ratio: 2 },
-    'long-coast': { count: 5, any: 2, ratio: 3 },
-    'desert-heavy': { count: 3, any: 1, ratio: 2 },
-    river: { count: 6, any: 3, ratio: 3 }, // three 3:1-any ports in a coastal cluster + 2:1 spread
-    dense: { count: 5, any: 2, ratio: 3 }, // island trade: a full complement of ports
-  };
-  const prof = portProfiles[archetype] || portProfiles.standard;
-
-  // Pick `count` distinct coastline hexes (shuffled for variety, deterministic).
+  // --- Ports (every archetype) ---
+  // Exactly 7 ports on every board: one 2:1 port per resource (all five —
+  // each resource's logo on its port, assigned randomly) + 2 generic 3:1
+  // ports. Positions are chosen randomly (seeded) from the map's coastal
+  // slots (the 12 coastline hexes), so any port hex may even be a desert.
   const coastIdx = cells.map((_, i) => i).filter((i) => coast[i].coast);
-  const portHexes = shuffle(coastIdx, rng).slice(0, prof.count);
+  const portHexes = shuffle(coastIdx, rng).slice(0, 7);
   const portHexSet = new Set(portHexes);
-
-  if (archetype === 'river') {
-    // River flavor: the 3:1-any ports sit in a coastal CLUSTER — anchor on the
-    // first shuffled coast hex, then grow the cluster along the coast (only
-    // hexes spatially adjacent to an existing cluster member). Rarely the
-    // cluster can't fill spatially; top up from the shuffled list so the
-    // port count stays exact. The 2:1 ports scatter over the remaining hexes.
-    const coastalKeys = new Set(coastIdx.map((i) => cellKey(cells[i].r, cells[i].q)));
-    const cluster = [portHexes[0]];
-    for (let k = 1; k < portHexes.length && cluster.length < prof.any; k++) {
-      const hi = portHexes[k];
-      const hiKey = cellKey(cells[hi].r, cells[hi].q);
-      const touches = cluster.some((ci) =>
-        DIRS.some(([dr, dq]) => coastalKeys.has(cellKey(cells[ci].r + dr, cells[ci].q + dq)) && cellKey(cells[ci].r + dr, cells[ci].q + dq) === hiKey)
-      );
-      if (touches) cluster.push(hi);
-    }
-    for (let k = 0; k < portHexes.length && cluster.length < prof.any; k++) {
-      if (!cluster.includes(portHexes[k])) cluster.push(portHexes[k]);
-    }
-    const ratioHexes = [];
-    for (const hi of portHexes) {
-      if (ratioHexes.length >= prof.ratio) break;
-      if (!cluster.includes(hi)) ratioHexes.push(hi);
-    }
-    cluster.forEach((hi) => hexes[hi].ports.push(portAny()));
-    ratioHexes.forEach((hi) =>
-      hexes[hi].ports.push(portRatio(RESOURCES[Math.floor(rng() * RESOURCES.length)]))
-    );
-  } else {
-    // Port types: first `any` hexes get 3:1-any; the rest get 2:1 of a random resource.
-    portHexes.forEach((hi, k) => {
-      let port;
-      if (k < prof.any) {
-        port = portAny();
-      } else {
-        port = portRatio(RESOURCES[Math.floor(rng() * RESOURCES.length)]);
-      }
-      hexes[hi].ports.push(port);
-    });
-  }
+  const portObjs = shuffle(
+    [...RESOURCES.map((res) => portRatio(res)), portAny(), portAny()],
+    rng
+  );
+  portHexes.forEach((hi, k) => hexes[hi].ports.push(portObjs[k]));
 
   const ports = portHexSet;
   return { hexes, ports: [...portHexSet], robberHex };

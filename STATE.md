@@ -24,11 +24,43 @@ No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic 
 - **resources:** `SHEEP, BRICK, WOOD, PEANUTS, ORE, DESERT` (PEANUTS replaces wheat)
 - **board:** 19 hexes (rows 3-4-5-4-3). hex = `{ r, q, resource, number, ports: [] }`.
   - `number` 2-12 (the classic weighted 2–12 die distribution: 2×1, 3×2, 4×3, 5×4, 6×4, 7×4, 8×3, 9×2, 10×1, 11×2, 12×1) or 0 for desert.
-  - `ports`: 2:1 (a resource) or 3:1 (any) — placed per map archetype.
-- **player:** `{ id, name, color, resources{}, settlements:Set, cities:Set, roads:Set, army, reserve[], score }`
-  - score = settlements(1) + cities(2); +2 for longest road (≥5) and +2 for largest army (≥3) when those are the max.
-  - **win at 10 points.**
-- **actions:** `roll` | `moveRobber(hex)` | `build(kind, cell)` (settlement|city|road) | `trade {offer, demand}` | `buy {offer, demand}` | `pass`
+  - **Ports (every archetype): exactly 7 per board** — one 2:1 port per resource (all five, each
+    with that resource's logo, assigned randomly) + 2 generic 3:1s. Positions are seeded-random on
+    the 12 coastal slots (one port per hex; any port hex may end up a desert).
+    `ports` entries: `{ kind:'ratio', resource:RES, ratio:2 }` | `{ kind:'any', resource:'ANY', ratio:3 }`.
+  - **Archetypes:** `random` is the **DEFAULT** (first in `ARCHETYPES`): the 19-hex multiset
+    (4 pasture/SHEEP, 3 hills/BRICK, 4 forest/WOOD, 4 fields/PEANUTS, 3 mountains/ORE, 1 desert)
+    is shuffled onto the 19 positions with a seeded-random desert location; number tokens come from
+    the per-game random bag. `standard`, `long-coast`, `desert-heavy`, `river`, `dense` keep fixed layouts.
+- **Trading rule:** bank ratio = `mods.tradeRatio` (default **4**). A player's cost: 3:1 when they
+  control a generic 3:1 port (a settlement/city on that port hex), 2:1 when they control a 2:1 port
+  of the offered resource; otherwise the base ratio. Player-to-player trades are unaffected.
+- **Opening-draft road rules:** draft road #1 (road round 1) must be adjacent to the player's
+  SECOND (most recently placed) settlement; road #2 must be adjacent to the FIRST.
+  Enforced in `legalActions` + `placeRoad`; bots use `choosePlacement`.
+- **Post-draft settlement rule:** a settlement built after the draft may only go on a vertex that
+  (1) is empty (max 2 settlements total), (2) has ≥1 of that player's roads on it, and
+  (3) is NOT edge-adjacent to any vertex holding a settlement/city. The draft phase keeps draft rules.
+- **player:** `{ id, name, color, resources{}, settlements:Set, cities:Set, roads:Set, army, reserve[], score,
+  devCards: [], vpCards: 0 }`
+  - score = settlements(1) + cities(2) + hidden VP cards (`vpCards`); +2 for longest road (≥5) and +2 for
+    largest army (≥3) when those are the max. **win at 10 points.**
+  - **Dev cards (this pass):** `devCards` = hidden hand of dev-card types. `state.devDeck` = the seeded
+    25-card deck (10 knight, 5 roadBuilder, 5 yearOfPlenty, 5 vp) shuffled in `start()`.
+    Buy: `buy {offer:{SHEEP:1,ORE:1,PEANUTS:1}, demand:{DEV:1}}` (deck must not be empty; the drawn card
+    goes into `devCards`). Play: `playDevCard {card, ...}` on your own turn, **one per turn**
+    (`state.devPlayed`, reset each turn; gated on `rolled` and no pending robber):
+    - `knight` → `army + 1` and MAY move the robber (optional `hex`, must differ from the current robber hex);
+    - `roadBuilder` → a free road on a legal edge adjacent to your own buildings (`cell` = edge index;
+      NOT subject to the opening-draft road rules);
+    - `yearOfPlenty` → +2 of a named resource (`resource` ∈ RES);
+    - `vp` → +1 hidden VP (`vpCards`, counted in score).
+    **Effective army** = `army` + knights still in hand (for the ≥3 largest-army bonus; a tie keeps the previous holder).
+- **Per-roll log (this pass):** `state.log` = array of
+  `{ n, roll:[d1,d2], gain:{playerId:{RES:count}}, robber:{hex, movedBy}|null, events:[short strings] }`,
+  one entry per dice roll, capped at the most recent 100 (`LOG_CAP` = 100; `room.stateSnapshot()` trims
+  the broadcast copy to the OLDEST 100).
+- **actions:** `roll` | `moveRobber(hex)` | `build(kind, cell)` (settlement|city|road) | `trade {offer, demand}` | `buy {offer, demand}` (incl. the `DEV` demand above) | `playDevCard {card:'knight'|'roadBuilder'|'yearOfPlenty'|'vp', hex? | cell? | resource?}` | `pass`
   - **opening placement** (before normal turns): `placeSettlement(vertexId)` / `placeRoad(edgeIdx)` —
     each player places 2 settlements, then 2 roads (in turn order; late joiners get a free 1+1).
     Settlement legal = vertex <2 occupants, ≤2 hexes touched, not edge-adjacent to any settlement/city.
@@ -41,7 +73,8 @@ No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic 
   `{rolls:{sum:count}, resReceived:{playerId:{resource:total}}, rollHistory:[recent ≤10],
   standings:null|[{rank,id,name,score}]}` (standings set on the winner, sorted desc).
 - **room:** `{ code, seed, map, mods, hostName, hostColor, bots, botDelayMs, turnLimit, placementLimit, players[], state, turn, winner }`
-- **mods:** `{ tradeRatio(2), extraPeanuts, robberLuck, startResources, targetScore }` + named presets.
+- **mods:** `{ tradeRatio(4), extraPeanuts, robberLuck, startResources, targetScore(10) }` + named presets
+  (the base 4:1 bank trade ratio is `tradeRatio`; port-gated 2:1/3:1 come from the ports on the board — see Trading rule).
 
 ## WS / room protocol (canonical — stages 3 & 4 MUST match this exactly)
 - **Endpoint:** `wss://cropofnow.com/catow/ws` (Caddy proxies `/catow/ws` → `127.0.0.1:3101`).
@@ -84,4 +117,38 @@ No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic 
 - [x] stage 4: real-time backend + deploy artifacts. `server/` (`room.js` = one authoritative `Game` per room — seat order, bot turns on ~1.2s timers via `chooseBotAction`, full-state broadcasts, `{end}` on winner, late-joiner opening deal, reconnect-by-name; `index.js` = ws transport + `GET /health`, in-memory rooms, loopback `127.0.0.1:3101`); `web/game/net.js` = `netSession` implementing the exact `localSession` interface (reconnect with backoff when a code is set); `ui.js` online mode (`?local=1`/`?play=1` stay local; otherwise netSession — host creates + gets a share-link box with `history.replaceState` to `?c=<CODE>`; join errors `no-such-room`/`room-full`/`room-over` re-lock the gate with the reason via `initGate(mount,{forceLock,reason})`; ~5s connect timeout falls back to local + toast); `gate.js` accepts `opts {forceLock, reason}`; `deploy/` artifacts written (not applied — stage 5). Verified: `node --check` all green; `server/room.test.js` + `server/index.test.js` (needs `npm install` for `ws`) + `web/game/net.test.js` all pass.
 - [x] board-visuals pass + real opening placement + timers + pause/end + stats. New SVG sprite + centered chips in `render.js`/`styles.css`/`index.html` (styles.css changes are append-only — do not regress); **real opening placement** (`state.placement`: 2 settlements + 2 roads per player in turn order, server-validated `placeSettlement`/`placeRoad`, deterministic `choosePlacement` for bots; late joiners get a free 1+1; official 7-card opening hand); **turn timers** (`turnLimit?`/`placementLimit?` create fields, seconds 0–600, placement default 120; only human steps timed; expiry auto-plays — roll + safe robber park + pass, or `choosePlacement`; client countdown with ~15s warning; pause freezes); **pause/end/back-to-lobby** (host-only `pause`/`resume`/`abandon` client messages, server broadcasts `{pause}`/`{resume}`/`{abandon}`, `state.paused` covers re-joiners, `not-host` error); **stats in engine** (`state.stats`: rolls, resReceived, rollHistory ≤10, standings on winner). Tests: placement legality/sequencing + auto-play + stats counters in `engine.test.js`; timer auto-play, pause/resume, abandon in `room.test.js`; placement-drain + clamped `placementLimit` in `index.test.js`/`e2e.test.js`; `bots.test.js` first-roll-7 re-roll case. All 7 suites green.
 - [x] post-game stats screen. `renderWin` in `ui.js` now renders `#win-stats` from `state.stats` alone (no server round-trip; works on both the `winner` path and the `abandon` path, local or online via full-state broadcasts): **podium** — full standings 1st–4th (rank + name + score, podium styling, 1st highlighted, each player's color; standings from `state.stats.standings` on a win, derived by score on abandon); **resources received** — per-player × per-resource table (sheep/brick/wood/peanuts/ore) using the resource icon sprite from `render.js`, per-player grand total, the largest total highlighted (`tr.top-res` + "Most:" caption); **most-rolled number** — highest-count die sum from `state.stats.rolls` (number + count) with a small distribution bar chart; **Back to lobby** (reuses the `abandon` seam — local session destroy / online re-lock, via `endKind`) and **Play again** (same players/map/mods). Degrades to the old win message when `state.stats` is missing. Verified: `node --check` all green, all 7 suites pass, headless-Chrome smoke of a short local game rendered the abandon-path stats screen (podium + resource table + buttons; roll bars correctly absent at 0 rolls).
-- **Next:** stage 5 — VPS wiring (Caddy path, systemd, checkout, verify). Main thread, not a subagent.
+- [x] rules pass: dev cards + random boards + trading + per-roll log (engine-side; owned files
+  `engine.js`/`maps.js`/`mods.js`/`bots.js` + their tests — `server/*`, `net.js`, `session.js` untouched by this pass).
+  **Dev cards** (25-card seeded deck; buy 1 sheep + 1 ore + 1 peanut; play knight/roadBuilder/yearOfPlenty/vp,
+  one per turn; knights count toward the effective army and may move the robber); **random ports** (every board:
+  five 2:1 + two 3:1 on seeded coastal slots); **random tiles** (`random` default archetype: full 19-hex multiset
+  + seeded desert position; number tokens from the per-game bag); **per-roll log** (`state.log`, capped at 100);
+  **opening-draft road rules** (road #1 → second settlement, #2 → first); **post-draft settlement rule**
+  (empty corner + own road on it + not adjacent to any settlement/city); **trading rule** (base 4:1;
+  port-gated 3:1/2:1 need a settlement/city on the port). Bots: dev buy/play valuation (strategic bots buy cards
+  only when useful — aggressive personalities don't hoard knights; dev plays use the low build bar, not the trade bar).
+  All suites green: engine 22, bots 6, mods 6, room, index, e2e, net (plus `room.test.js` green after the
+  dev-buy fix). One known failure in the OTHER pass's WIP: `web/game/session.test.js` expects a public
+  `s.destroyed` property that `session.js`'s `destroy()` only sets as a closure variable.
+- [x] UI pass: right-panel **hand** (my resources as compact icon+count stacks, dev cards fanned below;
+  other players show dev-card COUNTS only, no faces), **build/buy buttons** (Settlement / City / Road /
+  Buy dev card — disabled with cost chips when unaffordable or illegal; click enters placement mode that
+  glows ONLY legal cells, with a "no legal" hint; opening draft highlights legal placements only),
+  **dev-card play UX** (knight robber-move, roadBuilder edge highlight, yearOfPlenty resource pick,
+  VP instant; engine errors surface as toasts), **trade UI** (offer+want, live 4/3/2 cost by my controlled
+  ports, disabled when I can't pay), **chat panel** (last ~30, scroll, Enter sends via
+  `session.send({type:'chat',text})`, ephemeral buffer from the `on('chat')` subscription), **game-log panel**
+  (`state.log`, newest on top, capped ~50), **port icons on the board** (2:1 = the resource icon, 3:1 =
+  neutral "any"), **mobile ~390px** (board top; hand+build in a bottom bar; chat/log behind Hand/Chat/Log
+  tab sheets; timer/pause/abandon/stats kept), high-res vector board look preserved. Two bug fixes in the
+  pass: `render.js` now draws `.edge-halo` for unowned legal road edges (previously only inside the
+  owned-roads loop, so a legal-but-unowned edge never glowed); `ui.js` `placementSettlementLegal` now
+  rejects MY OWN occupied corner (the engine's `placeSettlement` guard), which had made my first
+  settlement a no-op and stalled the opening. Owned files: `web/game/ui.js`, `web/game/render.js`,
+  `web/styles.css` (append-only), `web/index.html`. Verified: `node --check` green, all 7 suites pass
+  (engine "PASS — 22 tests"), headless-Chrome screenshots at 1440×900 + 390×844 in `docs/`
+  (`uipass-desktop.png`, `uipass-mobile.png`, `uipass-mobile-chat.png` + console logs) with a clean
+  console and no placement stall. Notes: the UI no longer offers the engine-supported 5-peanut knight
+  BUILD — knights come via dev cards (engine keeps the rule; only the dev-card path is surfaced); the old
+  640px `.side > .card:has(> #actions)` CSS rule is dead.
+- **Next:** stage 5 — VPS wiring: Caddy path, systemd, checkout, verify (main thread, not a subagent).

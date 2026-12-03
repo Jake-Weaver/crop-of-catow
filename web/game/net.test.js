@@ -130,5 +130,54 @@ const state0 = {
   assert.equal(FakeWebSocket.instances.length, total, 'destroy() stops reconnecting');
 }
 
+// ---- 4. chat: forward to the server + listen for broadcasts --------------------
+{
+  const s = netSession({ code: 'CAT12345', name: 'Fred' });
+  const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+  assert.equal(s.host, false, 'a code session is a joiner');
+  await tick();
+  assert.deepEqual(ws.sent[0], { type: 'join', code: 'CAT12345', name: 'Fred' });
+
+  const seen = [];
+  s.on((m) => seen.push(m));
+  let overloadMsg = null;
+  s.on('chat', (m) => {
+    overloadMsg = m;
+  }); // the on('chat', cb) overload
+
+  // Server's room reply: turn 1 is the bot's, so game actions are withheld
+  // — but chat is NOT a game action and goes regardless of the turn.
+  ws.push({ type: 'room', code: 'CAT12345', you: 'h2', state: { ...state0, turn: 1 } });
+  s.send({ type: 'chat', text: 'yo room' });
+  assert.deepEqual(
+    ws.sent[ws.sent.length - 1],
+    { type: 'chat', text: 'yo room' },
+    'chat forwards as {type:chat, text} (not wrapped in an action)'
+  );
+  // The chat send must NOT have leaked a game action.
+  assert.ok(!ws.sent.some((m) => m.type === 'action'), 'no action was sent on a bot\'s turn');
+
+  // A server chat broadcast reaches both on(cb) and the on('chat') overload
+  // with the {from, text, ts} payload.
+  ws.push({ type: 'chat', from: 'Host', text: 'hi fred', ts: 123 });
+  const chats = seen.filter((m) => m.type === 'chat');
+  assert.deepEqual(
+    chats[chats.length - 1],
+    { type: 'chat', from: 'Host', text: 'hi fred', ts: 123 },
+    'the chat message flows to on(cb) subscribers'
+  );
+  assert.equal(overloadMsg.from, 'Host', 'the on(\'chat\') overload receives it');
+  assert.equal(overloadMsg.text, 'hi fred');
+  assert.equal(overloadMsg.ts, 123);
+
+  // Ephemeral: a LATE subscriber gets the state catch-up but no chat
+  // history (chat is not stored anywhere).
+  const late = [];
+  s.on((m) => late.push(m));
+  assert.ok(late.some((m) => m.type === 'state'), 'a late subscriber gets the state catch-up');
+  assert.ok(!late.some((m) => m.type === 'chat'), 'no chat history for a late subscriber');
+  s.destroy();
+}
+
 console.log('net.test.js: all green');
 process.exit(0);

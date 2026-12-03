@@ -5,7 +5,7 @@
 // and the win screen. The UI only talks to `session` + engine state (no
 // direct Game access), so a networked session is a drop-in.
 
-import { Game, BUILD_COSTS } from './engine.js';
+import { Game, BUILD_COSTS, DEV_COST } from './engine.js';
 import { ARCHETYPES } from './maps.js';
 import {
   getMods, mergeMods, DEFAULT_MODS, PRESETS, listPresets,
@@ -17,6 +17,7 @@ import { netSession } from './net.js';
 import {
   renderBoard, renderReserves, spinDice, setDice, playerScore,
   RESOURCE_META, resourceIcon,
+  DEV_CARD_META, renderDevHand, esc,
 } from './render.js';
 import { initGate, HOST_UNLOCK } from './gate.js';
 
@@ -72,6 +73,16 @@ let gateCode = null;
 // How the game on the stats screen ended: 'winner' (natural end) or
 // 'abandon' (host ended it mid-game). Decides where "Back to lobby" goes.
 let endKind = null;
+// Chat + dev-card-play UI state (UI pass). Chat is ephemeral on the wire, so
+// the buffer lives here (last ~60 kept, last 30 shown) and fills purely from
+// the session's chat subscription (local: echoed; online: server-broadcast).
+let chatBuf = [];
+let chatUnsub = null;
+// Active dev-card placement mode: null | {card} | {card, moveRobber}.
+// {card:'knight', moveRobber:true} glows every hex (except the robber's) and
+// a click sends the knight with a robber move; {card:'roadBuilder'} glows
+// legal edges. vp / yearOfPlenty resolve straight from the buttons.
+let devMode = null;
 
 // The gate can unlock in host mode (no share code). Map its sentinel to null so
 // netSession() creates a fresh room (we become the host) instead of joining.
@@ -137,7 +148,11 @@ function vertexFreeForSettlement(s, v) {
 }
 // ---- opening-placement legality (mirrors the engine's checks, so the same
 // corners/edges glow for the human as are legal server-side) -------------------
-function placementSettlementLegal(s, v) {
+function placementSettlementLegal(s, me, v) {
+  // The engine's placeSettlement() rejects a corner that already has YOUR
+  // building, so that corner must not glow (even though the "max 2 per
+  // vertex" rule leaves room for a second occupant).
+  if (me.settlements.includes(v) || me.cities.includes(v)) return false;
   if (!vertexFreeForSettlement(s, v)) return false;
   // interior corners (3+ touching hexes) never get an opening settlement.
   return s.vertices[v].hexes.length <= 2;
@@ -145,6 +160,36 @@ function placementSettlementLegal(s, v) {
 function placementRoadLegal(s, me, e) {
   const ed = s.edges[e];
   if (s.players.some((q) => q.roads.includes(e))) return false; // already owned
+  // Opening-draft rule (mirrors the engine): road #1 (round 1) goes out of
+  // your SECOND (most recent) settlement, road #2 (round 2) out of the first;
+  // a late joiner with one settlement uses it for both.
+  const n = me.settlements.length;
+  const req = !n ? null : s.placement && s.placement.round === 1
+    ? me.settlements[n - 1] : me.settlements[0];
+  if (req != null && ed.a !== req && ed.b !== req) return false;
+  return (
+    me.settlements.includes(ed.a) || me.cities.includes(ed.a) ||
+    me.settlements.includes(ed.b) || me.cities.includes(ed.b)
+  );
+}
+// Post-draft settlement legality (mirrors the engine's build() checks): an
+// empty corner that has one of your roads on it and is not edge-adjacent to
+// any settlement/city. The draft phase keeps `placementSettlementLegal`.
+function hasOwnRoadOn(s, me, v) {
+  for (const e of me.roads) {
+    const ed = s.edges[e];
+    if (ed.a === v || ed.b === v) return true;
+  }
+  return false;
+}
+function postDraftSettlementLegal(s, me, v) {
+  return vertexFreeForSettlement(s, v) && hasOwnRoadOn(s, me, v);
+}
+// Road-builder dev card: any unowned edge free-touching your buildings
+// (NOT subject to the opening-draft road rules).
+function roadBuilderLegal(s, me, e) {
+  if (s.players.some((q) => q.roads.includes(e))) return false;
+  const ed = s.edges[e];
   return (
     me.settlements.includes(ed.a) || me.cities.includes(ed.a) ||
     me.settlements.includes(ed.b) || me.cities.includes(ed.b)
@@ -153,7 +198,7 @@ function placementRoadLegal(s, me, e) {
 function legalSpots(s, me) {
   const out = { vertices: new Set(), edges: new Set() };
   if (!afford(me.resources, BUILD_COSTS.settlement)) return out;
-  for (let v = 0; v < s.vertices.length; v++) if (vertexFreeForSettlement(s, v)) out.vertices.add(v);
+  for (let v = 0; v < s.vertices.length; v++) if (postDraftSettlementLegal(s, me, v)) out.vertices.add(v);
   if (afford(me.resources, BUILD_COSTS.road)) {
     for (let e = 0; e < s.edges.length; e++) {
       const ed = s.edges[e];
@@ -448,12 +493,16 @@ function updatePreview() {
 function startGame(sameSeed) {
   if (session) session.destroy();
   if (unsub) unsub();
+  if (chatUnsub) { chatUnsub(); chatUnsub = null; }
   if (fallbackTimer) {
     clearTimeout(fallbackTimer);
     fallbackTimer = null;
   }
   mode = null;
   buildKind = null;
+  devMode = null;
+  chatBuf = [];
+  renderChat();
   lastRollKey = '';
   shareBuilt = false;
   netFallback = false;
@@ -509,6 +558,8 @@ function startGame(sameSeed) {
       toast('online unavailable — playing locally');
       session = localSession({ players, bots, map: config.map, mods: config.mods, seed, timers: config.timers });
       unsub = session.on(onMessage);
+      if (chatUnsub) { chatUnsub(); chatUnsub = null; }
+      chatUnsub = session.on('chat', onChatMsg);
       updateGameControls();
     }, 5000);
   }
@@ -516,6 +567,9 @@ function startGame(sameSeed) {
   // netSession emits the room's state) drives everything — the UI never
   // touches the Game directly, so both sessions are interchangeable.
   unsub = session.on(onMessage);
+  if (chatUnsub) { chatUnsub(); chatUnsub = null; }
+  chatUnsub = session.on('chat', onChatMsg);
+  setMobileTab('hand');
   updateGameControls();
   show('game');
 }
@@ -593,12 +647,84 @@ function onMessage(msg) {
   }
 }
 
+// ---- chat (ephemeral on the wire — the buffer lives in the UI) ------------------
+function onChatMsg(msg) {
+  chatBuf.push({ from: msg.from, text: msg.text, ts: msg.ts || Date.now() });
+  if (chatBuf.length > 60) chatBuf = chatBuf.slice(-60);
+  renderChat();
+}
+function renderChat() {
+  const list = $('#chat-list');
+  if (!list) return;
+  if (!chatBuf.length) {
+    list.innerHTML = '<p class="mod-note chat-empty">No messages yet — say hi.</p>';
+    return;
+  }
+  const myName = state ? (state.players.find((p) => p.id === session.you) || {}).name : null;
+  list.innerHTML = chatBuf.slice(-30).map((m) => {
+    const mine = myName && m.from === myName;
+    return `<div class="chat-line${mine ? ' chat-mine' : ''}"><span class="chat-who">${esc(m.from)}</span>${esc(m.text)}</div>`;
+  }).join('');
+  list.scrollTop = list.scrollHeight;
+}
+
+// ---- game log (newest first, capped at the last 50 rolls) ------------------------
+function renderLog() {
+  const box = $('#game-log');
+  if (!box || !state) return;
+  const s = state;
+  const entries = (s.log || []).slice(-50).reverse();
+  if (!entries.length) {
+    box.innerHTML = '<p class="mod-note log-empty">No rolls yet.</p>';
+    return;
+  }
+  const nameOf = (pid) => {
+    const p = s.players.find((q) => q.id === pid);
+    return p ? (p.id === session.you ? 'You' : esc(p.name)) : '?';
+  };
+  box.innerHTML = entries.map((en) => {
+    let gains = '—';
+    if (en.gain) {
+      const parts = [];
+      for (const pid of Object.keys(en.gain)) {
+        const res = en.gain[pid];
+        const bits = Object.keys(res).filter((r) => res[r]).map((r) => res[r] + ' ' + r.toLowerCase());
+        if (bits.length) parts.push(`<span class="log-gain">${nameOf(pid)} +${bits.join(', ')}</span>`);
+      }
+      gains = parts.join(' ') || '—';
+    }
+    const robber = en.robber
+      ? `<div class="log-sub log-robber">🗿 robber → hex ${en.robber.hex + 1} (by ${nameOf(en.robber.movedBy)})</div>`
+      : '';
+    const events = (en.events || [])
+      .map((ev) => `<div class="log-sub">${esc(ev)}</div>`)
+      .join('');
+    return `<div class="log-line"><span class="log-roll">Roll ${en.n} (${en.roll[0]}+${en.roll[1]})</span> → ${gains}${robber}${events}</div>`;
+  }).join('');
+}
+
+// ---- mobile tab strip (≤640px: hand / chat / log as bottom sheets) ----------------
+const M_TABS = { hand: 'hand-panel', chat: 'chat-card', log: 'log-card' };
+function setMobileTab(which) {
+  for (const [tab, id] of Object.entries(M_TABS)) {
+    const n = document.getElementById(id);
+    if (n) n.classList.toggle('m-open', tab === which);
+  }
+  for (const b of document.querySelectorAll('.m-tab')) {
+    b.classList.toggle('m-active', b.dataset.tab === which);
+  }
+}
+
 function renderGame() {
   if (!state) return;
   const s = state;
   const me = s.players.find((p) => p.id === session.you);
   const turn = meOf(s);
   const mine = isMyTurn();
+
+  // A dev-card placement mode only makes sense on your normal turn (not
+  // placement, not while the robber waits, not after a card was played).
+  if (devMode && (!mine || !s.rolled || s.robberPending || s.devPlayed || s.winner)) devMode = null;
 
   // turn banner
   const banner = $('#turn-banner');
@@ -629,7 +755,7 @@ function renderGame() {
     // Your placement step: glow the legal spots for the current piece.
     const vSet = new Set(), eSet = new Set();
     if (s.placement.piece === 'settlement') {
-      for (let v = 0; v < s.vertices.length; v++) if (placementSettlementLegal(s, v)) vSet.add(v);
+      for (let v = 0; v < s.vertices.length; v++) if (placementSettlementLegal(s, me, v)) vSet.add(v);
     } else {
       for (let e = 0; e < s.edges.length; e++) if (placementRoadLegal(s, me, e)) eSet.add(e);
     }
@@ -656,7 +782,23 @@ function renderGame() {
     view.haloColor = me.color;
     view.onVertex = (v) => onVertexClick(v);
     view.onEdge = (e) => onEdgeClick(e);
-  } else if (mine && s.robberPending && !s.winner) {
+  } else if (devMode && devMode.card === 'knight' && devMode.moveRobber && mine && !s.winner) {
+    // Knight with robber move: every hex glows except the one the robber is
+    // already on (the engine rejects that one).
+    const hSet = new Set(s.hexes.map((h) => h.index).filter((hi) => hi !== s.robberHex));
+    view.legalHexes = hSet;
+    view.onHex = (hi) => {
+      devMode = null;
+      session.send({ type: 'playDevCard', card: 'knight', hex: hi });
+    };
+  } else if (devMode && devMode.card === 'roadBuilder' && mine && !s.winner) {
+    const eSet = new Set();
+    for (let e = 0; e < s.edges.length; e++) if (roadBuilderLegal(s, me, e)) eSet.add(e);
+    view.legalEdges = eSet;
+    view.haloColor = me.color;
+    view.onEdge = (e) => onEdgeClick(e);
+  } else if (mine && s.rolled && !s.robberPending && !s.winner && !devMode) {
+    const spots = legalSpots(s, me);
     const hSet = new Set(s.hexes.map((h) => h.index));
     view.legalHexes = hSet;
     view.onHex = (hi) => {
@@ -667,46 +809,64 @@ function renderGame() {
   view.turnId = s.turn.id; // subtle glow on the current player's buildings
   renderBoard($('#board'), s, view);
 
-  // player panels
+  // player panels — your resources live in the hand card; others' cards are
+  // hidden (only their hidden dev-card COUNTS show, like the real game).
   const pb = $('#players');
   pb.innerHTML = '';
   for (const p of [...s.players].sort((a, b) => playerScore(s, b) - playerScore(s, a))) {
+    const devN = (p.devCards || []).length;
     const card = el('div', 'pcard' + (p.id === session.you ? ' me' : '') + (p.id === s.turn.id ? ' active' : ''));
     card.innerHTML =
       `<div class="pcard-head"><span class="turn-dot" style="background:${p.color}"></span>` +
-      `<b>${p.name}</b>${p.id === session.you ? '<span class="you-badge">you</span>' : ''}` +
+      `<b>${esc(p.name)}</b>${p.id === session.you ? '<span class="you-badge">you</span>' : ''}` +
       `<span class="pcard-score" title="Score">${playerScore(s, p)}</span></div>` +
-      `<div class="pcard-sub">${p.settlements.length}🏠 ${p.cities.length}🏛 ${p.roads.length}🛤</div>`;
-    const res = el('div', 'reserves');
-    renderReserves(res, p);
-    card.append(res);
+      `<div class="pcard-sub">${p.settlements.length}🏠 ${p.cities.length}🏛 ${p.roads.length}🛤` +
+      (devN ? ` <span class="dev-count" title="Hidden dev cards">${devN} ${devN === 1 ? 'dev card' : 'dev cards'}</span>` : '') +
+      `</div>`;
     pb.append(card);
   }
 
   renderActions();
+  renderHand();
+  renderLog();
 }
 
 function onVertexClick(v) {
   if (!isMyTurn()) return;
   const s = state, me = s.players.find((p) => p.id === session.you);
   if (s.placement && s.placement.piece === 'settlement') {
-    if (!placementSettlementLegal(s, v)) return;
+    if (!placementSettlementLegal(s, me, v)) return;
     session.send({ type: 'placeSettlement', cell: v });
     return;
   }
   if (mode === 'build' && buildKind === 'settlement') {
-    if (!vertexFreeForSettlement(s, v)) return;
+    if (!postDraftSettlementLegal(s, me, v)) return;
     session.send({ type: 'build', kind: 'settlement', cell: v });
   } else if (mode === 'build' && buildKind === 'city') {
     if (!me.settlements.includes(v)) return;
     session.send({ type: 'build', kind: 'city', cell: v });
   } else {
     // no kind selected: default to a settlement if affordable
-    if (!afford(me.resources, BUILD_COSTS.settlement) || !vertexFreeForSettlement(s, v)) return;
+    if (!afford(me.resources, BUILD_COSTS.settlement) || !postDraftSettlementLegal(s, me, v)) return;
     session.send({ type: 'build', kind: 'settlement', cell: v });
   }
   mode = null;
   buildKind = null;
+}
+// A dev-card chip in the hand: vp plays instantly; the others arm a board
+// highlight (or, for yearOfPlenty, the resource picker in the action panel).
+function onDevCardClick(card) {
+  const s = state;
+  const me = s.players.find((p) => p.id === session.you);
+  if (!isMyTurn() || !s.rolled || s.robberPending || s.devPlayed || s.winner) return;
+  if (!me.devCards.includes(card)) return;
+  if (card === 'vp') {
+    devMode = null;
+    session.send({ type: 'playDevCard', card: 'vp' });
+    return;
+  }
+  devMode = { card };
+  renderGame();
 }
 function onEdgeClick(e) {
   if (!isMyTurn()) return;
@@ -714,6 +874,12 @@ function onEdgeClick(e) {
   if (s.placement && s.placement.piece === 'road') {
     if (!placementRoadLegal(s, me, e)) return;
     session.send({ type: 'placeRoad', cell: e });
+    return;
+  }
+  if (devMode && devMode.card === 'roadBuilder') {
+    if (!roadBuilderLegal(s, me, e)) return;
+    devMode = null;
+    session.send({ type: 'playDevCard', card: 'roadBuilder', cell: e });
     return;
   }
   if (mode !== 'build' || buildKind !== 'road') {
@@ -733,6 +899,32 @@ function costHTML(cost) {
   return Object.entries(cost)
     .map(([k, n]) => `<span class="cost" title="${k}">${resourceIcon(k, 14)}${n}</span>`)
     .join(' ');
+}
+
+// ---- your hand: resource stack + hidden dev cards --------------------------------
+function renderHand() {
+  const s = state;
+  const me = s.players.find((p) => p.id === session.you);
+  renderReserves($('#hand-reserves'), me);
+  renderDevHand($('#hand-dev'), me);
+  // Chips are clickable only on your normal turn with the card still in hand.
+  const canPlay = isMyTurn() && s.rolled && !s.robberPending && !s.devPlayed && !s.winner;
+  for (const chip of document.querySelectorAll('#hand-dev .dev-chip')) {
+    chip.disabled = !canPlay || !me.devCards.includes(chip.dataset.devcard);
+  }
+  const hint = $('#hand-hint');
+  if (devMode && devMode.card === 'knight' && devMode.moveRobber) {
+    hint.textContent = 'Pick a glowing hex to move the robber with your knight.';
+    hint.hidden = false;
+  } else if (devMode && devMode.card === 'roadBuilder') {
+    hint.textContent = 'Click a glowing edge to build your free road.';
+    hint.hidden = false;
+  } else if (devMode && devMode.card === 'yearOfPlenty') {
+    hint.textContent = 'Pick a resource to gain two of (buttons below).';
+    hint.hidden = false;
+  } else {
+    hint.hidden = true;
+  }
 }
 
 function renderActions() {
@@ -771,6 +963,8 @@ function renderActions() {
     renderTradePanel();
     $('#ab-buy').hidden = true;
     $('#ab-trade').hidden = true;
+    $('#ab-dev').hidden = true;
+    renderDevSub();
     return;
   }
 
@@ -786,19 +980,14 @@ function renderActions() {
   }
 
   if (canAct) {
-    for (const kind of ['settlement', 'road', 'city', 'knight']) {
+    for (const kind of ['settlement', 'road', 'city']) {
       const ok = afford(me.resources, BUILD_COSTS[kind]);
       const active = mode === 'build' && buildKind === kind;
       const b = mk(
         kind[0].toUpperCase() + kind.slice(1) + ' ' + costHTML(BUILD_COSTS[kind]),
         ok,
         () => {
-          if (kind === 'knight') {
-            session.send({ type: 'build', kind: 'knight' });
-            mode = null;
-            buildKind = null;
-            return;
-          }
+          devMode = null; // building and dev-card placement don't mix
           mode = active ? null : 'build';
           buildKind = active ? null : kind;
           renderGame();
@@ -807,9 +996,27 @@ function renderActions() {
       );
       if (!ok) b.classList.add('ab-dim');
     }
+    // Buy a dev card (1 sheep + 1 ore + 1 peanut, fixed) — show the deck count.
+    const deck = s.devDeck || [];
+    const canBuyDev = deck.length > 0 && afford(me.resources, DEV_COST);
+    const db = mk(
+      '🎴 Dev card (' + deck.length + ') ' + costHTML(DEV_COST),
+      canBuyDev,
+      () => session.send({ type: 'buy', offer: { ...DEV_COST }, demand: { DEV: 1 } }),
+      canBuyDev ? '' : ' ab-cost'
+    );
+    if (!canBuyDev) db.classList.add('ab-dim');
     mk('🔁 Buy', true, () => toggleSub('buy'));
     mk('🤝 Trade', true, () => toggleSub('trade'));
     mk('⏭ Pass', canPass, () => session.send({ type: 'pass' }));
+    // No legal cells for the active build kind? Say so instead of a dead glow.
+    if (mode === 'build' && buildKind === 'settlement' && !legalSpots(s, me).vertices.size) {
+      bar.append(el('div', 'ab-wait ab-hint', 'No legal settlement spots — pick another move.'));
+    } else if (mode === 'build' && buildKind === 'road' && !legalSpots(s, me).edges.size) {
+      bar.append(el('div', 'ab-wait ab-hint', 'No legal road spots — pick another move.'));
+    } else if (mode === 'build' && buildKind === 'city' && !me.settlements.length) {
+      bar.append(el('div', 'ab-wait ab-hint', 'You need a settlement to upgrade into a city.'));
+    }
   } else if (canRobber) {
     mk('⏭ Pass', canPass, () => session.send({ type: 'pass' }));
   }
@@ -822,8 +1029,60 @@ function renderActions() {
 
   renderBuyPanel();
   renderTradePanel();
+  renderDevSub();
   $('#ab-buy').hidden = true;
   $('#ab-trade').hidden = true;
+}
+
+// ---- dev-card play sub-panel (knight / road builder / year of plenty) ------------
+function renderDevSub() {
+  const panel = $('#ab-dev');
+  if (!devMode || !state) { panel.hidden = true; panel.innerHTML = ''; return; }
+  const s = state;
+  panel.hidden = false;
+  panel.innerHTML = '';
+  const card = devMode.card;
+  const sendCard = (payload) => { devMode = null; session.send({ type: 'playDevCard', card, ...payload }); };
+  const cancel = () => { devMode = null; renderGame(); };
+
+  if (card === 'knight') {
+    panel.append(el('p', 'mod-note', devMode.moveRobber
+      ? 'Pick a glowing hex to move the robber.'
+      : 'Knight: army +1. You may also move the robber this turn.'));
+    const row = el('div', 'sub-row');
+    if (!devMode.moveRobber) {
+      const arm = el('button', 'btn sub-btn', '⚔️ Arm knight');
+      arm.addEventListener('click', () => sendCard({}));
+      row.append(arm);
+      const move = el('button', 'btn sub-btn', '🗿 Move the robber too…');
+      move.addEventListener('click', () => { devMode = { card: 'knight', moveRobber: true }; renderGame(); });
+      row.append(move);
+    } else {
+      const cancelBtn = el('button', 'btn sub-btn sub-cancel', 'Cancel');
+      cancelBtn.addEventListener('click', cancel);
+      row.append(cancelBtn);
+    }
+    panel.append(row);
+  } else if (card === 'roadBuilder') {
+    panel.append(el('p', 'mod-note', 'Click a glowing edge to place your free road.'));
+    const row = el('div', 'sub-row');
+    const cancelBtn = el('button', 'btn sub-btn sub-cancel', 'Cancel');
+    cancelBtn.addEventListener('click', cancel);
+    row.append(cancelBtn);
+    panel.append(row);
+  } else if (card === 'yearOfPlenty') {
+    panel.append(el('p', 'mod-note', 'Year of Plenty: gain two of any resource.'));
+    const row = el('div', 'sub-row');
+    for (const r of RESOURCE_META) {
+      const b = el('button', 'btn sub-btn', r.label + ' ×2');
+      b.addEventListener('click', () => sendCard({ resource: r.key }));
+      row.append(b);
+    }
+    const cancelBtn = el('button', 'btn sub-btn sub-cancel', 'Cancel');
+    cancelBtn.addEventListener('click', cancel);
+    row.append(cancelBtn);
+    panel.append(row);
+  }
 }
 
 function toggleSub(which) {
@@ -1026,6 +1285,7 @@ function renderWin() {
   $('#win-suffix').textContent = winner ? ' wins!' : '';
   $('#win-trophy').textContent = winner ? '🏆' : '🏳️';
   $('#win-note').hidden = !winner;
+  setMobileTab(null); // the game's bottom sheets shouldn't float over the stats screen
   show('win');
 }
 
@@ -1163,8 +1423,13 @@ function backToLobby() {
     fallbackTimer = null;
   }
   if (unsub) { unsub(); unsub = null; }
+  if (chatUnsub) { chatUnsub(); chatUnsub = null; }
   if (session) { session.destroy(); session = null; }
   state = null;
+  chatBuf = [];
+  devMode = null;
+  renderChat();
+  setMobileTab(null);
   show('setup');
   buildSetup();
   buildMapPanelRefresh();
@@ -1236,8 +1501,12 @@ function relockGate(reason) {
   }
   if (session) session.destroy();
   if (unsub) unsub();
+  if (chatUnsub) { chatUnsub(); chatUnsub = null; }
   session = null;
   state = null;
+  chatBuf = [];
+  devMode = null;
+  renderChat();
   netFallback = false;
   $('#app').hidden = true;
   show('setup'); // hide game/win behind the gate
@@ -1277,8 +1546,9 @@ function rulesMarkup() {
         2 brick, 2 sheep, 1 peanut — the "start resources" mod can change it).
         Then, going around the table, everyone places <b>2 settlements</b> —
         each on an empty corner that touches at most 2 hexes and doesn't sit
-        next to any other building — and then <b>2 roads</b>, each one out
-        from one of your own settlements. All of it is free. Rolling begins
+        next to any other building — and then <b>2 roads</b>, free. The roads
+        follow the draft rule: your first road goes out of your <b>second</b>
+        settlement, your second road out of your <b>first</b>. Rolling begins
         after the last road is down. (If the host turns on the timer, a stalled
         step is auto-played for you.)</p>
       </section>
@@ -1295,10 +1565,24 @@ function rulesMarkup() {
       <section>
         <h3>Building</h3>
         <ul>
-          <li><b>Settlement</b> — on an empty corner that doesn't touch your own buildings. ${costHTML(BUILD_COSTS.settlement)}</li>
+          <li><b>Settlement</b> — on an empty corner that has one of <i>your</i> roads on it and isn't edge-adjacent to any settlement or city. ${costHTML(BUILD_COSTS.settlement)}</li>
           <li><b>Road</b> — out from your settlement or city. ${costHTML(BUILD_COSTS.road)}</li>
           <li><b>City</b> — upgrade one of your settlements; it then produces double. ${costHTML(BUILD_COSTS.city)}</li>
-          <li><b>Knight</b> — ${costHTML(BUILD_COSTS.knight)} Three knights = a very serious army.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h3>Dev cards</h3>
+        <p>Buy one for ${costHTML(DEV_COST)} (the deck has 25: 10 knight, 5 road
+        builder, 5 year of plenty, 5 victory point). You may play <b>one</b> per
+        turn, from the chips in your hand:</p>
+        <ul>
+          <li><b>Knight</b> — army +1 (knights you still hold count toward your
+            army), and you may move the robber for free.</li>
+          <li><b>Road builder</b> — a free road on any edge touching your
+            buildings.</li>
+          <li><b>Year of Plenty</b> — +2 of any resource you name.</li>
+          <li><b>Victory point</b> — a hidden point you keep.</li>
         </ul>
       </section>
 
@@ -1321,8 +1605,9 @@ function rulesMarkup() {
 
       <section>
         <h3>Scoring &amp; winning</h3>
-        <p>Settlement = 1 point, city = 2 points, <b>+2</b> for the longest road
-        (5 or more connected), <b>+2</b> for the largest army (3 or more knights).
+        <p>Settlement = 1 point, city = 2 points, +1 per hidden victory-point
+        card, <b>+2</b> for the longest road (5 or more connected), <b>+2</b> for
+        the largest army (3 or more knights — knights still in your hand count).
         First to the target score (${DEFAULT_MODS.targetScore} by default — the mods
         can change it) wins.</p>
       </section>
@@ -1388,6 +1673,33 @@ function boot() {
     buildSetup();
   });
   $('#start').addEventListener('click', () => startGame(false));
+
+  // room chat — the message list fills from the session's chat subscription
+  // (local: echoed by the session; online: server broadcast), never pushed by
+  // hand, so both modes stay consistent.
+  $('#chat-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = $('#chat-input');
+    const text = input.value.trim();
+    if (!text || !session) return;
+    session.send({ type: 'chat', text });
+    input.value = '';
+    input.focus();
+  });
+
+  // dev-card chips (renderDevHand rewrites the container's innerHTML, so the
+  // listener lives on the container, not the chips)
+  $('#hand-dev').addEventListener('click', (e) => {
+    const chip = e.target.closest('.dev-chip');
+    if (chip && !chip.disabled) onDevCardClick(chip.dataset.devcard);
+  });
+
+  // mobile tab strip (desktop: the strip is display:none, harmless)
+  for (const b of document.querySelectorAll('.m-tab')) {
+    b.addEventListener('click', () => {
+      setMobileTab(b.classList.contains('m-active') ? null : b.dataset.tab);
+    });
+  }
 
   // pause / end controls (host-only online; local play is always yours)
   wireGameControls();

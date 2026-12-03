@@ -2,8 +2,12 @@
 // Vanilla ESM, no DOM/browser globals. Pure data + helpers; deterministic.
 
 // Default mod set. Field meanings:
-//   tradeRatio    (2)      bank "named resource" trade cost: pay tradeRatio of one
-//                          resource for 1 of another (classic default 2:1).
+//   tradeRatio    (4)      bank "named resource" trade cost when the player
+//                          controls NO port: pay tradeRatio of one resource
+//                          for 1 of another (4:1). Better rates come from
+//                          ports a settlement/city of the player sits ON:
+//                          a controlled 2:1 port of resource A = 2 of A for 1,
+//                          a controlled generic 3:1 port = 3 of any for 1.
 //   extraPeanuts  (false)  when true, every player starts with +3 PEANUTS.
 //   robberLuck    (0)      0..1 chance that rolling a NON-7 still triggers a robber
 //                          steal. 0 = classic (robber only on a 7).
@@ -12,7 +16,7 @@
 //                          2 sheep, 1 grain/peanut, no ore); mods can change it.
 //   targetScore   (10)     points needed to win.
 export const DEFAULT_MODS = {
-  tradeRatio: 2,
+  tradeRatio: 4,
   extraPeanuts: false,
   robberLuck: 0,
   startResources: { SHEEP: 2, BRICK: 2, WOOD: 2, PEANUTS: 1, ORE: 0 },
