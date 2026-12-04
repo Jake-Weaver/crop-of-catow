@@ -83,8 +83,10 @@ No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic 
   - **opening placement** (before normal turns): `placeSettlement(vertexId)` / `placeRoad(edgeIdx)` —
     draft order settle→road→settle→road (settlement #1, road on it, settlement #2, road on it; in
     turn order; late joiners get a free 1+1).
-    Settlement legal = EMPTY corner (one building per corner), ≤2 hexes touched, not
-    edge-adjacent to any settlement/city. Road legal = unowned edge free-touching the placer's own
+    Settlement legal = EMPTY corner (one building per corner), not edge-adjacent to any
+    settlement/city (the distance rule); interior 3-hex corners are legal too — same as a
+    post-draft build — a corner just needs every edge-adjacent corner empty. Road legal = unowned
+    edge free-touching the placer's own
     settlement/city, touching the settlement just placed (draft order), and with NO opponent
     settlement/city at either endpoint. Server-validated; bots use the deterministic
     `choosePlacement`. Opening hand = the official 7-card

@@ -426,11 +426,13 @@ test('presets', () => {
 test('opening placement: settlement rules', () => {
   const g = new Game({ players: P3, seed: 42 }).start();
   const s = g.state;
-  // Out-of-range and interior corners (touching 3+ hexes) are illegal.
+  // Out-of-range corners are illegal. Interior (3-hex) corners are legal
+  // opening spots (per the distance rule — they just need all edge-adjacent
+  // corners empty), matching the post-draft build rule.
   assert.throws(() => g.placeSettlement('a', 9999), /illegal settlement spot/);
   const interior = s.vertices.findIndex((v) => v.hexes.length > 2);
   assert.ok(interior >= 0, 'the standard board has interior corners');
-  assert.throws(() => g.placeSettlement('a', interior), /illegal settlement spot/);
+  assert.strictEqual(g._placementSettlementLegal(interior), true, 'interior (3-hex) corners are legal opening spots');
   // A legal corner: a places their first settlement.
   const v = g.legalActions('a').filter((x) => x.type === 'placeSettlement' && x.ok)[0].cell;
   g.applyAction({ type: 'placeSettlement', cell: v });

@@ -220,8 +220,11 @@ export class Game {
   // ---- opening placement -----------------------------------------------------
   // Settlement legality: EMPTY vertex (no settlement/city of any player may
   // share a corner — with the road rule below, a shared corner is "road-dead"
-  // and could deadlock a draft road), touching at most 2 hexes, not adjacent
-  // (via an edge) to any existing settlement/city of any player.
+  // and could deadlock a draft road), and NOT adjacent (via an edge) to any
+  // existing settlement/city of any player (the distance rule: a settlement
+  // is never less than two roads from another). Interior corners (touching 3
+  // hexes) ARE legal — exactly as a post-draft build() — they just need every
+  // edge-adjacent corner to be empty.
   // Road legality: edge not yet taken by any road, adjacent to one of the
   // placer's own settlements/cities (occupying an edge also forbids a second
   // road of any player's on it). DRAFT ROAD RULE: each road is placed
@@ -238,7 +241,6 @@ export class Game {
       0
     );
     if (here >= 1) return false; // corners hold at most ONE building
-    if (s.vertices[v].hexes.length > 2) return false;
     return !(s.vertexAdj[v] || []).some((u) =>
       s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u))
     );

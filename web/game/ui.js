@@ -153,11 +153,11 @@ function vertexFreeForSettlement(s, v) {
 // ---- opening-placement legality (mirrors the engine's checks, so the same
 // corners/edges glow for the human as are legal server-side) -------------------
 function placementSettlementLegal(s, me, v) {
-  // Corners hold one building at most (mirrors the engine), plus the
-  // interior/adjacency checks.
-  if (!vertexFreeForSettlement(s, v)) return false;
-  // interior corners (3+ touching hexes) never get an opening settlement.
-  return s.vertices[v].hexes.length <= 2;
+  // Corners hold one building at most (mirrors the engine), and the corner
+  // must not be edge-adjacent to any existing settlement/city (the distance
+  // rule). Interior corners (touching 3 hexes) ARE legal — same as a
+  // post-draft build — so there is no "2-hex" restriction.
+  return vertexFreeForSettlement(s, v);
 }
 // No other player's building may sit on either endpoint of a road (your own
 // endpoint is what the road extends from, so that's fine) — mirrors the
@@ -1562,8 +1562,8 @@ function rulesMarkup() {
         <p>2–4 players. Everyone starts with the free 7-card hand (2 wood,
         2 brick, 2 sheep, 1 peanut — the "start resources" mod can change it).
         Then, going around the table, everyone places <b>2 settlements</b> —
-        each on an empty corner that touches at most 2 hexes and doesn't sit
-        next to any other building — and then <b>2 roads</b>, free. The roads
+        each on an empty corner (any corner, even one shared by 3 hexes) that
+        doesn't sit next to any other building — and then <b>2 roads</b>, free. The roads
         follow the draft rule: your first road goes out of your <b>second</b>
         settlement, your second road out of your <b>first</b>. Rolling begins
         after the last road is down. (If the host turns on the timer, a stalled
