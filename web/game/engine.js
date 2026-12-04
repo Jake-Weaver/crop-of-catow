@@ -290,6 +290,8 @@ export class Game {
       throw new Error('that corner already has your building');
     if (!this._placementSettlementLegal(cell))
       throw new Error('illegal settlement spot (occupied, interior, or too close)');
+    if (this._vertexHasOpponentRoad(p, cell))
+      throw new Error('a settlement cannot sit on another player\'s road');
     p.settlements.push(cell);
     this._advancePlacement();
     return p;
@@ -543,6 +545,8 @@ export class Game {
       // touches at least one of the player's own roads.
       if (!this._vertexHasRoad(p, v))
         throw new Error('a settlement needs one of your roads on that corner');
+      if (this._vertexHasOpponentRoad(p, v))
+        throw new Error('a settlement cannot sit on another player\'s road');
       pay(p.resources, cost);
       p.settlements.push(v);
       this._logEvent(p, 'built a settlement');
@@ -584,6 +588,24 @@ export class Game {
     for (const e of p.roads) {
       const ed = s.edges[e];
       if (ed.a === v || ed.b === v) return true;
+    }
+    return false;
+  }
+  // Mirror of _roadEndpointClear: a corner that holds an OPPONENT's road may
+  // not become your settlement/city. Without this, a road placed on an empty
+  // corner could later be "orphaned" onto a foreign settlement when someone
+  // builds there — the visual the 12-03 road-ownership fix closed one way
+  // only. In the opening draft this is a no-op (the distance rule already keeps
+  // a round-2 settlement off every round-1 road endpoint); it bites in the
+  // post-draft build phase.
+  _vertexHasOpponentRoad(p, v) {
+    const s = this.state;
+    for (const q of s.players) {
+      if (q.id === p.id) continue;
+      for (const e of q.roads) {
+        const ed = s.edges[e];
+        if (ed.a === v || ed.b === v) return true;
+      }
     }
     return false;
   }
@@ -961,7 +983,10 @@ export class Game {
                 const near = (s.vertexAdj[v] || []).some((u) =>
                   s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u))
                 );
-                if (here === 0 && !near && this._vertexHasRoad(p, v)) // corners hold one building
+                if (
+                  here === 0 && !near && this._vertexHasRoad(p, v) &&
+                  !this._vertexHasOpponentRoad(p, v) // corners hold one building
+                )
                   out.push({ type: 'build', kind, cell: v });
               }
             } else if (kind === 'city') {

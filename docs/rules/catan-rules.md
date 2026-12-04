@@ -60,6 +60,11 @@
   interior vertices that means the three neighboring vertices are all empty, and
   for coastal vertices (which touch 1 or 2 neighboring vertices) all of those
   are empty. A road must attach to a settlement the player just placed.
+- **No shared corners (Catow rule):** a road may never end on a corner holding
+  another player's settlement or city, and a settlement may never be built on a
+  corner holding another player's road — so a corner can't mix your building with
+  someone else's road (and vice-versa). This is the engine's "road-ownership"
+  invariant, enforced both ways.
 - After the second settlement is placed, the player **collects the initial
   resources**: one resource card for **each producing hex adjacent to that
   second settlement** (typically 3–6 cards; fewer if the settlement is on the

@@ -156,8 +156,9 @@ function placementSettlementLegal(s, me, v) {
   // Corners hold one building at most (mirrors the engine), and the corner
   // must not be edge-adjacent to any existing settlement/city (the distance
   // rule). Interior corners (touching 3 hexes) ARE legal — same as a
-  // post-draft build — so there is no "2-hex" restriction.
-  return vertexFreeForSettlement(s, v);
+  // post-draft build — so there is no "2-hex" restriction. (The opponent-road
+  // check is a no-op in the draft but kept for symmetry with the engine.)
+  return vertexFreeForSettlement(s, v) && !hasOpponentRoadOn(s, me, v);
 }
 // No other player's building may sit on either endpoint of a road (your own
 // endpoint is what the road extends from, so that's fine) — mirrors the
@@ -198,7 +199,21 @@ function hasOwnRoadOn(s, me, v) {
   return false;
 }
 function postDraftSettlementLegal(s, me, v) {
-  return vertexFreeForSettlement(s, v) && hasOwnRoadOn(s, me, v);
+  return vertexFreeForSettlement(s, v) && hasOwnRoadOn(s, me, v) && !hasOpponentRoadOn(s, me, v);
+}
+// Mirror of the engine's _vertexHasOpponentRoad: a corner that already holds an
+// opponent's road is not a legal settlement spot (the same corner can't mix
+// your building with their road). No-op in the opening draft (distance rule
+// already bars it); the real gate in the post-draft build phase.
+function hasOpponentRoadOn(s, me, v) {
+  for (const q of s.players) {
+    if (q.id === me.id) continue;
+    for (const e of q.roads) {
+      const ed = s.edges[e];
+      if (ed.a === v || ed.b === v) return true;
+    }
+  }
+  return false;
 }
 // Road-builder dev card: any unowned edge free-touching your buildings
 // (NOT subject to the opening-draft road rules).

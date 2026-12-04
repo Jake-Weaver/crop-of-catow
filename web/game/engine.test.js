@@ -638,6 +638,63 @@ test('roads can never sit on another player\'s settlement/city', () => {
     'the draft applier rejects the blocked edge'
   );
 });
+
+// Mirror of the 12-03 road rule: a settlement/city cannot be built on a corner
+// that already holds an OPPONENT'S road. Without this, a road placed on an
+// empty corner could later be "orphaned" onto a foreign building when someone
+// builds there — the road-ownership fix closed that one direction only (road on
+// settlement), leaving the reverse (settlement on opponent's road) to produce
+// the same "a road stuck to someone else's building" visual.
+test('a settlement cannot be built on another player\'s road corner', () => {
+  const g = new Game({ players: P3, seed: 42 }).start();
+  const s = g.state;
+  drivePlacement(g);
+  g.applyAction({ type: 'roll' });
+  if (s.robberPending) g.applyAction({ type: 'moveRobber', hex: s.robberHex });
+  const a = s.players[0], b = s.players[1];
+  // Get a legal settlement corner for a (extend a road if none exists yet).
+  const settleCand = () => g.legalActions('a').filter((x) => x.type === 'build' && x.kind === 'settlement');
+  a.resources = { SHEEP: 1, ORE: 2, WOOD: 2, PEANUTS: 1 };
+  let v = -1;
+  for (let i = 0; i < 30 && v < 0; i++) {
+    const c = settleCand();
+    if (c.length) { v = c[0].cell; break; }
+    const ext = g.legalActions('a').find((x) => x.type === 'build' && x.kind === 'road');
+    if (ext) { g.applyAction({ type: 'build', kind: 'road', cell: ext.cell }); continue; }
+    // road network saturated: attach a test-only road to a free, distant port corner.
+    const open = s.vertices.findIndex((wt) => {
+      const w = wt.id;
+      const here = s.players.reduce((n, q) => n + (q.settlements.includes(w) ? 1 : 0) + (q.cities.includes(w) ? 1 : 0), 0);
+      const near = (s.vertexAdj[w] || []).some((u) => s.players.some((q) => q.settlements.includes(u) || q.cities.includes(u)));
+      return here === 0 && !near && s.vertices[w].hexes.some((hi) => s.hexes[hi].ports.length);
+    });
+    assert.ok(open >= 0, 'a free, distant corner exists');
+    const e0 = s.edges.findIndex((ed, e) => (ed.a === open || ed.b === open) && !s.players.some((q) => q.roads.includes(e)));
+    a.roads.push(e0);
+    v = open;
+    break;
+  }
+  assert.ok(v >= 0, 'a legal settlement corner was found');
+  // Manufacture the buggy state: an opponent (b) road now sits on that corner.
+  let eOpp = -1;
+  for (let i = 0; i < s.edges.length; i++) {
+    const ed = s.edges[i];
+    if ((ed.a === v || ed.b === v) && !s.players.some((q) => q.roads.includes(i))) { eOpp = i; break; }
+  }
+  assert.ok(eOpp >= 0, 'a free edge touches the corner');
+  b.roads.push(eOpp);
+  assert.ok(
+    !g.legalActions('a').some((x) => x.type === 'build' && x.kind === 'settlement' && x.cell === v),
+    'legalActions omits the corner once an opponent road sits on it'
+  );
+  a.resources = { SHEEP: 1, ORE: 1, WOOD: 1, PEANUTS: 1 }; // full settlement cost
+  assert.throws(
+    () => g.applyAction({ type: 'build', kind: 'settlement', cell: v }),
+    /cannot sit on another player/,
+    'post-draft settlement build on an opponent\'s road is rejected'
+  );
+});
+
 function a2settle(g) {
   // a places its first settlement (turn 0 of the fresh game) and returns the
   // corner — captured before the draft drive so the "occupied corner" check

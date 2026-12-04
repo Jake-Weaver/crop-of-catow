@@ -47,10 +47,18 @@ No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic 
 - **Road-ownership rule:** a road can NEVER have another player's settlement/city at either
   endpoint — draft roads, post-draft road builds, and roadBuilder cards alike (engine helper
   `_roadEndpointClear`; mirrored in `ui.js` `roadEndpointClear` for halos/clicks). This is what
-  stops a bot's draft road from extending onto an opponent's corner.
+  stops a bot's draft road from extending onto an opponent's corner. **Mirror rule (12-04):** the
+  reverse is also closed — a settlement/city can NOT be built on a corner holding an OPPONENT's
+  road (engine `_vertexHasOpponentRoad`, gated in `placeSettlement` + `build()` + the `legalActions`
+  settlement candidate list; mirrored in `ui.js` `hasOpponentRoadOn`). Without it a road placed on
+  an empty corner could be orphaned onto a foreign settlement built later — the same "road stuck to
+  someone else's building" visual the first rule closed one direction only. No-op in the opening
+  draft (the distance rule already bars a round-2 settlement off every round-1 road endpoint); the
+  real gate in the post-draft build phase.
 - **Post-draft settlement rule:** a settlement built after the draft may only go on a vertex that
-  (1) is empty (one building per corner), (2) has ≥1 of that player's roads on it, and
-  (3) is NOT edge-adjacent to any vertex holding a settlement/city (two roads away minimum).
+  (1) is empty (one building per corner), (2) has ≥1 of that player's roads on it,
+  (3) is NOT edge-adjacent to any vertex holding a settlement/city (two roads away minimum), and
+  (4) does NOT hold an opponent's road (mirror rule above).
   The draft phase keeps draft rules.
 - **Anti-stall endgame:** `state.stall` counts consecutive turns with no board progress (progress =
   any `build`, any `playDevCard`; rolls, bank trades, player trades, passes and dev-card PURCHASES
@@ -137,7 +145,8 @@ No third-party trademarked board-game names, artwork, or IP; no *Peanuts*-comic 
 - **Never** reference *Peanuts*-comic IP.
 - **Board invariants (engine-validated, single gate `game.applyAction`):** one building per corner;
   roads never end on an opponent's settlement/city (draft, build, roadBuilder); post-draft
-  settlements need a free corner + own road + two-roads-away; draft order settle→road→settle→road.
+  settlements need a free corner + own road + two-roads-away + NO opponent's road on the corner
+  (mirror of the road rule); draft order settle→road→settle→road.
   The UI (`ui.js`) mirrors every engine legality check for halos/clicks — keep them in sync.
 - **Anti-stall endgame:** 12 consecutive no-progress turns (`mods.stallTurns`, 0 = off) end the game
   on the unique highest score — the game must always be terminable; bots cap buy/trade at 5/turn
