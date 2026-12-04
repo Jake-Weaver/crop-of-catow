@@ -55,7 +55,9 @@ const state0 = {
     bots: [{ name: 'Bee', personality: 'balanced', level: 'easy' }],
     seed: 9,
   });
-  assert.equal(s.host, true, 'a codeless session is the host');
+  // The host flag comes from the server's seat (`you === 'h1'`), so it is
+  // unknown (false) until the room reply flips it.
+  assert.equal(s.host, false, 'host unknown before the room reply');
   const ws = FakeWebSocket.instances[0];
   assert.match(ws.url, /^wss?:\/\/.+\/catow\/ws$/);
   await tick();
@@ -68,6 +70,7 @@ const state0 = {
 
   ws.push({ type: 'room', code: 'CAT12345', you: 'h1', state: state0 });
   assert.equal(s.you, 'h1');
+  assert.equal(s.host, true, 'seated as h1 -> the host (may end the game)');
   assert.equal(s.code, 'CAT12345');
   assert.ok(s.botIds.has('b1'), 'bot ids exposed');
   assert.deepEqual(seen[0], { type: 'state', state: state0 }, 'room reply emits the initial state');
@@ -100,6 +103,7 @@ const state0 = {
   assert.deepEqual(ws.sent[0], { type: 'join', code: 'CAT12345', name: 'Fred' });
   ws.push({ type: 'room', code: 'CAT12345', you: 'h2', state: { ...state0, players: [...state0.players, { id: 'h2', name: 'Fred' }] } });
   assert.equal(s.you, 'h2');
+  assert.equal(s.host, false, 'seated as h2 -> not the host (End stays disabled)');
   assert.equal(s.code, 'CAT12345');
   s.destroy();
 }
@@ -176,6 +180,23 @@ const state0 = {
   s.on((m) => late.push(m));
   assert.ok(late.some((m) => m.type === 'state'), 'a late subscriber gets the state catch-up');
   assert.ok(!late.some((m) => m.type === 'chat'), 'no chat history for a late subscriber');
+  s.destroy();
+}
+
+// ---- 5. default room: a CODE session the server seats as h1 IS the host ---------
+// Regression: the default room's FIRST joiner arrives with a code but the server
+// seats them as `h1` (the host). The old client derived `host` from
+// "!config.code", so this person's End button was disabled even though the
+// server would have let them end it. `host` now tracks the server's `you`.
+{
+  const s = netSession({ code: 'PEANUTS', name: 'Pea' });
+  const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+  assert.equal(s.host, false, 'host unknown before the room reply');
+  await tick();
+  assert.deepEqual(ws.sent[0], { type: 'join', code: 'PEANUTS', name: 'Pea' });
+  ws.push({ type: 'room', code: 'PEANUTS', you: 'h1', state: state0 });
+  assert.equal(s.you, 'h1');
+  assert.equal(s.host, true, 'first joiner of the default room is seated h1 -> host');
   s.destroy();
 }
 

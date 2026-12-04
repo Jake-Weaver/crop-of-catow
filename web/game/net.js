@@ -212,8 +212,15 @@ export function netSession(config = {}) {
     get destroyed() {
       return destroyed;
     },
-    // true when this client created the room (vs joined with a code).
-    host: !config.code,
+    // Can this client control the room (pause / end)? The SERVER decides: it is
+    // the client seated in the host seat (`h1`). `you` is null until the room
+    // reply, so this starts false and flips true when the reply says `h1`.
+    // Deriving it from `you` (not from "did we send a create") is what makes the
+    // default room work — its FIRST joiner is seated as `h1` by the server even
+    // though the client arrived with a code, so they must still get the controls.
+    get host() {
+      return you === 'h1';
+    },
     botIds,
     send,
     on,

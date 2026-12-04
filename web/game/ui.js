@@ -620,6 +620,10 @@ function onMessage(msg) {
     const key = state.turnCount + '-' + (state.lastRoll ? state.lastRoll.join('') : '');
     lastRollKey = key;
     renderGame();
+    // Re-sync the Pause/End buttons: the host flag (and thus who may end the
+    // game) is only known once the server's room reply has seated us, which
+    // arrives as this first state message. Cheap + idempotent on later states.
+    updateGameControls();
     if (key !== prevKey && state.lastRoll) spinDice($('#dice'), state.lastRoll);
     else setDice($('#dice'), state.lastRoll);
   } else if (msg.type === 'end') {
