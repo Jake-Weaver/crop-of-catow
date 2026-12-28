@@ -46,6 +46,8 @@ a lock screen.
 
 ## If it breaks
 
+- **Offline since 2026-12-28 (Jake), on purpose.** `/catow` returns 404, and `catow-ws.service` and `crop-of-catow-pull.timer` are stopped and disabled, so pushes don't deploy. To bring it back: uncomment the `catow.caddy` import in the Caddyfile, reload Caddy, then `systemctl enable --now catow-ws.service crop-of-catow-pull.timer`.
+
 **What runs:** a systemd pull timer (`crop-of-catow-pull.timer`, every 1 min) runs
 `crop-of-catow-pull.service` as user `bobweaver`, which runs `deploy/pull.sh`:
 `git -C /opt/crop-of-catow pull -q --ff-only`, and — **only when the pull changed `server/`** —
